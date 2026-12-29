@@ -1,0 +1,31 @@
+[build-system]
+requires = ["uv_build>=0.10.0,<0.15.0"]
+build-backend = "uv_build"
+
+[project]
+name = "proton-cage"
+version = "0.1.0"
+description = "Lightweight bubblewrap sandbox runner for executing third-party Windows applications via Steam Proton on Ubuntu"
+readme = "README.md"
+requires-python = ">=3.12"
+# Runtime strictly uses Python stdlib so end-users need zero pip/venv setup.
+dependencies = []
+
+[project.scripts]
+proton-cage = "proton_cage.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.9",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

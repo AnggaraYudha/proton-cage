@@ -1,0 +1,56 @@
+# proton-cage
+
+A lightweight, auditable Linux CLI for running untrusted third-party Windows executables (portable builds and standard installers) via your existing native Steam Proton installation — strictly sandboxed from your personal Ubuntu files and completely invisible to the Steam client.
+
+## Key Properties
+- **Strict Host Isolation (`bwrap`):** Sandboxed processes never see your host `/home`, SSH keys, browser profiles, webcam, USB devices, or host D-Bus session.
+- **Zero Steam Footprint:** Launches Steam's Proton binaries directly without creating non-Steam shortcuts or Steam activity.
+- **Zero Runtime Dependencies:** Pure Python 3 standard library (`>= 3.12`) wrapping native Linux tools (`bwrap`, `gocryptfs`, `fusermount3`).
+- **Optional Encrypted Vault & Clean Teardown:** Opaque on-disk cage IDs, optional `gocryptfs` hidden vault with auto-lock on exit, save-file checkpoints, and transparent uninstall.
+
+## Requirements
+
+### Required
+- **OS:** Ubuntu Linux (Wayland recommended)
+- **Python:** 3.12+ (`/usr/bin/python3` — no `pip` or virtualenv needed)
+- **Sandbox:** `bubblewrap` (`sudo apt install bubblewrap`)
+- **Steam + Proton:** Existing native Steam installation with at least one Steam Proton build (e.g., `Proton - Experimental` or `Proton 9/10`) and `Steam Linux Runtime 3.0 (sniper)`
+
+### Optional (auto-detected when present)
+- **Encrypted Vault:** `gocryptfs` and `libsecret-tools` (`sudo apt install gocryptfs libsecret-tools`)
+- **`.7z` / `.rar` Archives:** `7zip` (`sudo apt install 7zip`; `.zip` works out of the box)
+- **Isolated X11 Fallback:** `Xwayland` (ships with Ubuntu Wayland) or `gamescope` (`sudo apt install gamescope`)
+
+## Installation
+
+Clone the repository and run `./install.sh`:
+
+```bash
+git clone https://github.com/AnggaraYudha/proton-cage.git
+cd proton-cage
+./install.sh
+```
+
+- **Standard install (`./install.sh`):** Copies `src/proton_cage` into `~/.local/share/proton-cage/app/` and installs the `~/.local/bin/proton-cage` command. Once installed, you can safely delete the cloned repository folder (keep `./uninstall.sh` if you want to uninstall before `self-uninstall` is added).
+- **Developer / editable install (`./install.sh --editable`):** Creates a symlink to this repo's `src/` instead of copying, so code edits take effect immediately without re-installing. Do not delete the repo while using `--editable`.
+
+## Commands
+
+Available now (more commands are added each milestone):
+
+| Command | Description |
+| --- | --- |
+| `proton-cage --help` | Show CLI usage and available subcommands |
+| `proton-cage --version` | Print installed version |
+| `proton-cage doctor` | Verify `bwrap`, display session, Steam Proton, and optional tools |
+
+## Uninstallation
+
+```bash
+./uninstall.sh
+```
+
+## Documentation
+- [Threat Model](docs/threat-model.md)
+- [Architecture Decision Records](docs/adr/)
+- [Development Progress](docs/PROGRESS.md)
