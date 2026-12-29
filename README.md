@@ -52,6 +52,8 @@ Run `proton-cage --help` or `proton-cage <command> --help` for full option detai
 | `proton-cage list [--locked]` | List configured cages (`-L` authenticates, lists hidden vault cages, and auto-locks) |
 | `proton-cage rename <cage> <new-alias>` | Rename a cage's display alias without moving its opaque directory |
 | `proton-cage config <cage> [--net on\|off]` | View or update saved per-cage defaults (`--net`, `--proton`, `--display`, `--main-exe`) |
+| `proton-cage move <cage> {--to-normal \| --to-vault}` | Move an entire cage (app, prefix, saves, checkpoints) into or out of the vault |
+| `proton-cage export <cage> <dir_or_zip> [-L]` | Export `<cage>/app/` with normal filenames to a directory or `.zip` archive |
 | `proton-cage remove <cage> [--keep-saves \| --wipe]` | Preview disk usage & detected saves, then archive saves or wipe the cage |
 
 ### Importing, Installing & Running
@@ -73,6 +75,8 @@ Run `proton-cage --help` or `proton-cage <command> --help` for full option detai
 | Command | Description |
 | --- | --- |
 | `proton-cage vault {init \| status \| list \| lock}` | Initialize, inspect, list, or lock the optional `gocryptfs` encrypted vault |
+| `proton-cage vault set-auth {custom \| keyring}` | Switch vault authentication between a custom password and Ubuntu Login Keyring |
+| `proton-cage vault passwd` | Change the custom vault passphrase (when using `custom` auth mode) |
 | `proton-cage self-uninstall` | Transparently uninstall `proton-cage` (CLI only, export saves + wipe, or full wipe) |
 
 ## Uninstallation

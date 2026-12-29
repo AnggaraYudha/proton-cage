@@ -11,10 +11,11 @@ Users need optional at-rest encryption for private cages so neither file content
    - Stores ciphertext (contents + encrypted filenames) in `~/.local/share/proton-cage/vault.enc/` (`0700`).
    - Projects the decrypted virtual view only in RAM via FUSE at `$XDG_RUNTIME_DIR/proton-cage/vault/` (`tmpfs`, `0700`), which the OS automatically wipes on logout, reboot, or hard crash.
    - Uses hardware AES-NI (~500 MB/s – 1.5+ GB/s), grows dynamically with zero fixed disk-image sizing, and requires no root privileges to mount/unmount.
-2. **Key Management (GNOME Login Keyring + `sudo -k -v` Auth Gate):**
-   - `proton-cage vault init` generates a random 256-bit master key (`secrets.token_urlsafe(32)`) and stores it in Ubuntu's `login` keyring via `secret-tool`. Because `pam_gnome_keyring` automatically re-encrypts the `login` keyring whenever the user changes their Ubuntu password, the vault never becomes stuck on an old password.
-   - Every unlock first runs `sudo -k -v` (and immediately `sudo -k` afterward to clear the timestamp) so unlocking actively verifies the user's current Ubuntu password without leaving an open sudo session.
-   - Passphrases are piped strictly over stdin (`-passfile /dev/stdin`), never passed via CLI arguments.
+2. **Key Management (Dual Auth Modes: GNOME Login Keyring or Custom Passphrase):**
+   - **`keyring` mode (default):** `proton-cage vault init` generates a random 256-bit master key (`secrets.token_urlsafe(32)`) and stores it in Ubuntu's `login` keyring via `secret-tool`. `pam_gnome_keyring` automatically re-encrypts the `login` keyring whenever the user rotates their Ubuntu password. Every unlock verifies the current Ubuntu password via `sudo -k -v` (and clears the timestamp with `sudo -k`).
+   - **`custom` mode:** Stores no secret in GNOME Keyring and requires no `sudo`; unlocks prompt via `getpass.getpass()` and pipe the custom passphrase directly into `gocryptfs -passfile /dev/stdin`.
+   - **Instant Switching (`vault set-auth {custom|keyring}` & `vault passwd`):** Uses `gocryptfs -passwd` with an anonymous pipe FD (`-passfile /proc/self/fd/<fd>`) for the old password and `stdin` for the new password, re-wrapping the 32-byte master key in `gocryptfs.conf` in ~0.1s without re-encrypting vault files.
+   - Passphrases are never passed via CLI arguments or written to temporary files.
 3. **Crash-Resilient Auto-Lock (RAII + Signals + Idle Timeout):**
    - `VaultManager.unlocked()` wraps every locked operation in `try/finally` + `SIGINT`/`SIGTERM` handlers that retry `fusermount3 -u` (with `-uz` last-resort fallback) and `rmdir` the mountpoint.
    - `gocryptfs -idle 30m` serves as an independent failsafe if `proton-cage` is terminated with `SIGKILL`.

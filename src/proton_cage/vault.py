@@ -10,19 +10,21 @@ Architecture (Ports & Adapters):
 
 from __future__ import annotations
 
+import getpass
 import os
 import secrets
 import shutil
 import signal
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import FrameType
 from typing import Protocol
 
+from proton_cage.config import VaultAuthMode, load_global_config, save_global_config
 from proton_cage.registry import CageRegistry
 
 KEYRING_SERVICE = "proton-cage"
@@ -43,6 +45,7 @@ class VaultAuthError(VaultError):
 class VaultStatus:
     initialized: bool
     mounted: bool
+    auth_mode: VaultAuthMode
     cipher_dir: Path
     mount_dir: Path
 
@@ -59,6 +62,9 @@ class AuthGatePort(Protocol):
 
 class FuseMountPort(Protocol):
     def init_cipherdir(self, cipher_dir: Path, passphrase: str) -> None: ...
+    def change_passphrase(
+        self, cipher_dir: Path, old_passphrase: str, new_passphrase: str
+    ) -> None: ...
     def mount(
         self, cipher_dir: Path, mount_dir: Path, passphrase: str, *, idle_timeout: str
     ) -> None: ...
@@ -164,6 +170,43 @@ class GoCryptFSAdapter:
             detail = (proc.stderr or proc.stdout).strip()
             raise VaultError(f"gocryptfs init failed: {detail}")
 
+    def change_passphrase(self, cipher_dir: Path, old_passphrase: str, new_passphrase: str) -> None:
+        gocryptfs = shutil.which("gocryptfs")
+        if not gocryptfs:
+            raise VaultError("gocryptfs not found. Install with: sudo apt install gocryptfs")
+
+        # gocryptfs --passwd reads the old password from -passfile and the new password from
+        # stdin; passing the old password over an anonymous pipe FD avoids temp files and argv.
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, f"{old_passphrase}\n".encode())
+        os.close(write_fd)
+        os.set_inheritable(read_fd, True)
+        try:
+            proc = subprocess.run(
+                [
+                    gocryptfs,
+                    "-q",
+                    "-passwd",
+                    "-passfile",
+                    f"/proc/self/fd/{read_fd}",
+                    str(cipher_dir),
+                ],
+                pass_fds=(read_fd,),
+                input=f"{new_passphrase}\n",
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        finally:
+            os.close(read_fd)
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            if proc.returncode == 12 or "Password incorrect" in detail:
+                raise VaultAuthError("Current vault passphrase is incorrect.")
+            raise VaultError(f"gocryptfs password change failed: {detail}")
+
     def mount(
         self, cipher_dir: Path, mount_dir: Path, passphrase: str, *, idle_timeout: str
     ) -> None:
@@ -261,38 +304,50 @@ class VaultManager:
         keyring: KeyringPort | None = None,
         auth_gate: AuthGatePort | None = None,
         fuse: FuseMountPort | None = None,
+        prompt_fn: Callable[[str], str] = getpass.getpass,
         idle_timeout: str = DEFAULT_IDLE_TIMEOUT,
     ) -> None:
+        self.data_root = data_root
         self.cipher_dir = data_root / "vault.enc"
         self.runtime_dir = runtime_dir or default_runtime_dir()
         self.mount_dir = self.runtime_dir / "vault"
         self.keyring = keyring or GnomeKeyringAdapter()
         self.auth_gate = auth_gate or SudoAuthGate()
         self.fuse = fuse or GoCryptFSAdapter()
+        self.prompt_fn = prompt_fn
         self.idle_timeout = idle_timeout
 
     def status(self) -> VaultStatus:
+        global_cfg = load_global_config(self.data_root)
         return VaultStatus(
             initialized=(self.cipher_dir / "gocryptfs.conf").is_file(),
             mounted=self.fuse.is_mounted(self.mount_dir),
+            auth_mode=global_cfg.vault_auth_mode,
             cipher_dir=self.cipher_dir,
             mount_dir=self.mount_dir,
         )
 
-    def init_vault(self) -> VaultStatus:
-        """Initialize `vault.enc/`, store a random 256-bit key in GNOME Keyring, and lock."""
+    def init_vault(self, *, auth_mode: VaultAuthMode = VaultAuthMode.KEYRING) -> VaultStatus:
+        """Initialize `vault.enc/` in either `keyring` or `custom` auth mode, then lock."""
         if self.status().initialized:
             raise VaultError(f"Encrypted vault already exists at {self.cipher_dir}.")
 
-        self.auth_gate.verify_password()
+        if auth_mode == VaultAuthMode.KEYRING:
+            self.auth_gate.verify_password()
+            master_key = secrets.token_urlsafe(32)
+        else:
+            master_key = self._prompt_new_custom_passphrase()
 
-        master_key = secrets.token_urlsafe(32)
         self.cipher_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.cipher_dir, 0o700)
 
         try:
             self.fuse.init_cipherdir(self.cipher_dir, master_key)
-            self.keyring.store_secret(master_key)
+            if auth_mode == VaultAuthMode.KEYRING:
+                self.keyring.store_secret(master_key)
+            else:
+                self.keyring.clear_secret()
+            self._save_auth_mode(auth_mode)
 
             # Mount once to pre-create internal layout (`cages/` + `archived-saves/`), then lock.
             self._prepare_mount_dir()
@@ -314,6 +369,62 @@ class VaultManager:
             raise
 
         return self.status()
+
+    def set_auth_mode(self, target_mode: VaultAuthMode) -> VaultStatus:
+        """Switch vault authentication between `keyring` (Ubuntu password) and `custom`."""
+        st = self.status()
+        if not st.initialized:
+            raise VaultError("Encrypted vault is not initialized yet. Run: proton-cage vault init")
+        if st.mounted:
+            raise VaultError(
+                "Vault is currently mounted. Lock it first with 'proton-cage vault lock'."
+            )
+        if st.auth_mode == target_mode:
+            return st
+
+        if target_mode == VaultAuthMode.CUSTOM:
+            self.auth_gate.verify_password()
+            old_key = self.keyring.lookup_secret()
+            if not old_key:
+                raise VaultError(
+                    "Vault key not found in Ubuntu Login Keyring. Ensure your keyring is unlocked."
+                )
+            new_pass = self._prompt_new_custom_passphrase()
+            self.fuse.change_passphrase(self.cipher_dir, old_key, new_pass)
+            self._save_auth_mode(VaultAuthMode.CUSTOM)
+            self.keyring.clear_secret()
+        else:
+            old_pass = self.prompt_fn("[proton-cage vault] Current custom passphrase: ")
+            if not old_pass:
+                raise VaultAuthError("Passphrase cannot be empty.")
+            self.auth_gate.verify_password()
+            new_key = secrets.token_urlsafe(32)
+            self.fuse.change_passphrase(self.cipher_dir, old_pass, new_key)
+            self.keyring.store_secret(new_key)
+            self._save_auth_mode(VaultAuthMode.KEYRING)
+
+        return self.status()
+
+    def change_custom_password(self) -> None:
+        """Rotate the custom vault passphrase (only when `auth_mode == custom`)."""
+        st = self.status()
+        if not st.initialized:
+            raise VaultError("Encrypted vault is not initialized yet. Run: proton-cage vault init")
+        if st.mounted:
+            raise VaultError(
+                "Vault is currently mounted. Lock it first with 'proton-cage vault lock'."
+            )
+        if st.auth_mode != VaultAuthMode.CUSTOM:
+            raise VaultError(
+                "Vault currently uses Ubuntu Login Keyring (tracks your Ubuntu password). "
+                "To switch to a custom password, run: proton-cage vault set-auth custom"
+            )
+
+        old_pass = self.prompt_fn("[proton-cage vault] Current custom passphrase: ")
+        if not old_pass:
+            raise VaultAuthError("Passphrase cannot be empty.")
+        new_pass = self._prompt_new_custom_passphrase()
+        self.fuse.change_passphrase(self.cipher_dir, old_pass, new_pass)
 
     def lock(self) -> bool:
         """Explicitly unmount the vault if currently mounted; returns True if it was mounted."""
@@ -337,13 +448,18 @@ class VaultManager:
             )
             return
 
-        self.auth_gate.verify_password()
-        master_key = self.keyring.lookup_secret()
-        if not master_key:
-            raise VaultError(
-                "Vault key not found in Ubuntu Login Keyring. Ensure your desktop keyring is "
-                "unlocked or re-store the key."
-            )
+        if st.auth_mode == VaultAuthMode.KEYRING:
+            self.auth_gate.verify_password()
+            master_key = self.keyring.lookup_secret()
+            if not master_key:
+                raise VaultError(
+                    "Vault key not found in Ubuntu Login Keyring. Ensure your desktop keyring is "
+                    "unlocked or switch auth mode."
+                )
+        else:
+            master_key = self.prompt_fn("[proton-cage vault] Custom passphrase: ")
+            if not master_key:
+                raise VaultAuthError("Vault passphrase cannot be empty.")
 
         self._prepare_mount_dir()
         self.fuse.mount(self.cipher_dir, self.mount_dir, master_key, idle_timeout=self.idle_timeout)
@@ -382,6 +498,19 @@ class VaultManager:
         os.chmod(self.runtime_dir, 0o700)
         self.mount_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.mount_dir, 0o700)
+
+    def _save_auth_mode(self, mode: VaultAuthMode) -> None:
+        cfg = load_global_config(self.data_root)
+        save_global_config(self.data_root, replace(cfg, vault_auth_mode=mode))
+
+    def _prompt_new_custom_passphrase(self) -> str:
+        first = self.prompt_fn("[proton-cage vault] New custom passphrase: ")
+        if not first:
+            raise VaultAuthError("Passphrase cannot be empty.")
+        confirm = self.prompt_fn("[proton-cage vault] Confirm new passphrase: ")
+        if first != confirm:
+            raise VaultAuthError("Passphrases do not match.")
+        return first
 
 
 def _cleanup_empty_mount_dir(mount_dir: Path) -> None:

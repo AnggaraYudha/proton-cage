@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+import zipfile
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -324,6 +325,62 @@ def format_bytes(num_bytes: int) -> str:
             return f"{int(size)} B" if unit == "B" else f"{size:.1f} {unit}"
         size /= 1024.0
     return f"{size:.1f} TB"
+
+
+def move_cage(
+    source_reg: CageRegistry,
+    dest_reg: CageRegistry,
+    identifier: str,
+) -> CageRecord:
+    """Crash-safely migrate a cage between normal storage and the encrypted vault.
+
+    Uses copy-then-delete (instead of `os.rename`) because normal storage (ext4) and the
+    mounted vault (FUSE tmpfs) live on different filesystems.
+    """
+    record = source_reg.get_cage(identifier)
+    dest_reg._ensure_alias_unique(record.config.alias)
+
+    dest_dir = dest_reg.cages_dir / record.config.id
+    if dest_dir.exists():
+        raise RegistryError(f"Destination cage ID collision: {dest_dir}")
+
+    dest_reg.cages_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copytree(record.root_dir, dest_dir, symlinks=True)
+        os.chmod(dest_dir, 0o700)
+        if not (dest_dir / "cage.toml").is_file():
+            raise RegistryError("Migrated cage is missing cage.toml; aborting delete of source.")
+    except BaseException:
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        raise
+
+    shutil.rmtree(record.root_dir)
+    return CageRecord(config=record.config, root_dir=dest_dir)
+
+
+def export_cage_app(cage: CageRecord, destination: Path) -> Path:
+    """Export `<cage>/app/` with normal filenames to a regular folder or `.zip` archive."""
+    if not cage.app_dir.is_dir() or not any(cage.app_dir.rglob("*")):
+        raise RegistryError(f"Cage '{cage.config.alias}' has no files in app/ to export.")
+
+    dest = destination.expanduser().resolve()
+    if dest.suffix.lower() == ".zip":
+        if dest.exists():
+            raise RegistryError(f"Destination archive already exists: {dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(cage.app_dir.rglob("*")):
+                rel = item.relative_to(cage.app_dir).as_posix()
+                if item.is_dir():
+                    continue
+                zf.write(item, arcname=rel)
+        return dest
+
+    if dest.exists():
+        raise RegistryError(f"Destination directory already exists: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(cage.app_dir, dest, symlinks=False)
+    return dest
 
 
 def _contains_files(path: Path) -> bool:

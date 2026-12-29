@@ -20,11 +20,17 @@ class UninstallPolicy(StrEnum):
     WIPE = "wipe"
 
 
+class VaultAuthMode(StrEnum):
+    KEYRING = "keyring"
+    CUSTOM = "custom"
+
+
 @dataclass(frozen=True)
 class GlobalConfig:
     default_proton: str | None = None
     default_display: DisplayMode = DisplayMode.WAYLAND
     default_uninstall_policy: UninstallPolicy = UninstallPolicy.ASK
+    vault_auth_mode: VaultAuthMode = VaultAuthMode.KEYRING
     steam_root: str | None = None
 
 
@@ -93,6 +99,7 @@ def load_global_config(data_root: Path) -> GlobalConfig:
         default_proton=_opt_str(raw.get("default_proton")),
         default_display=_parse_display(raw.get("default_display")),
         default_uninstall_policy=_parse_uninstall_policy(raw.get("default_uninstall_policy")),
+        vault_auth_mode=_parse_vault_auth_mode(raw.get("vault_auth_mode")),
         steam_root=_opt_str(raw.get("steam_root")),
     )
 
@@ -105,6 +112,7 @@ def save_global_config(data_root: Path, config: GlobalConfig) -> Path:
             "default_proton": config.default_proton,
             "default_display": config.default_display.value,
             "default_uninstall_policy": config.default_uninstall_policy.value,
+            "vault_auth_mode": config.vault_auth_mode.value,
             "steam_root": config.steam_root,
         }
     )
@@ -162,3 +170,9 @@ def _parse_uninstall_policy(value: Any) -> UninstallPolicy:
     if value is None:
         return UninstallPolicy.ASK
     return UninstallPolicy(str(value))
+
+
+def _parse_vault_auth_mode(value: Any) -> VaultAuthMode:
+    if value is None:
+        return VaultAuthMode.KEYRING
+    return VaultAuthMode(str(value))

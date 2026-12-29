@@ -15,6 +15,7 @@ from proton_cage import __version__
 from proton_cage.config import (
     GlobalConfig,
     UninstallPolicy,
+    VaultAuthMode,
     default_data_root,
     load_global_config,
 )
@@ -33,7 +34,9 @@ from proton_cage.registry import (
     CageRegistry,
     RegistryError,
     discover_executables,
+    export_cage_app,
     format_bytes,
+    move_cage,
 )
 from proton_cage.runner import (
     CommandExecutor,
@@ -71,6 +74,8 @@ command groups:
     list                List configured cages (pass --locked / -L for hidden vault cages)
     rename              Rename a cage's display alias without moving its directory
     config              View or update saved cage defaults (network, Proton, display, main_exe)
+    move                Move a cage between normal storage and the encrypted vault
+    export              Export a cage's app/ files with normal names to a folder or .zip
     remove              Preview disk usage/saves, then archive saves or wipe the cage
 
   Importing, Installing & Running:
@@ -85,7 +90,7 @@ command groups:
     open-saves          Open a shell at the cage's save folder (auto-locks vault on exit)
 
   Encrypted Vault & Uninstall:
-    vault               Manage the optional gocryptfs vault (init, status, list, lock)
+    vault               Manage the gocryptfs vault (init, status, list, lock, set-auth, passwd)
     self-uninstall      Transparently uninstall proton-cage (CLI only, export + wipe, or wipe)
 
 Run 'proton-cage <command> --help' for command-specific options.
@@ -410,16 +415,67 @@ def build_parser() -> argparse.ArgumentParser:
 
     vault_parser = subparsers.add_parser(
         "vault",
-        help="Manage the optional encrypted gocryptfs vault (init, status, list, lock).",
+        help=(
+            "Manage the optional encrypted gocryptfs vault "
+            "(init, status, list, lock, set-auth, passwd)."
+        ),
     )
     vault_sub = vault_parser.add_subparsers(dest="vault_command", required=True)
-    vault_sub.add_parser(
+    vault_init_p = vault_sub.add_parser(
         "init",
-        help="Initialize encrypted vault.enc/ and store master key in Ubuntu Login Keyring.",
+        help="Initialize encrypted vault.enc/ (keyring or custom passphrase).",
     )
-    vault_sub.add_parser("status", help="Show vault initialization and mount state.")
+    vault_init_p.add_argument(
+        "--auth",
+        choices=[VaultAuthMode.KEYRING.value, VaultAuthMode.CUSTOM.value],
+        default=VaultAuthMode.KEYRING.value,
+        help="Authentication mode: keyring (Ubuntu password, default) or custom passphrase.",
+    )
+    vault_sub.add_parser("status", help="Show vault initialization, auth mode, and mount state.")
     vault_sub.add_parser("list", help="Authenticate, list hidden vault cages, and auto-lock.")
     vault_sub.add_parser("lock", help="Explicitly unmount/lock the vault if currently mounted.")
+    vault_auth_p = vault_sub.add_parser(
+        "set-auth",
+        help="Switch vault authentication between Ubuntu keyring and a custom passphrase.",
+    )
+    vault_auth_p.add_argument(
+        "mode",
+        choices=[VaultAuthMode.KEYRING.value, VaultAuthMode.CUSTOM.value],
+        help="Target authentication mode.",
+    )
+    vault_sub.add_parser(
+        "passwd",
+        help="Change the custom vault passphrase (when vault auth mode is 'custom').",
+    )
+
+    move_parser = subparsers.add_parser(
+        "move",
+        help="Move an entire cage (app, prefix, saves, checkpoints) into or out of the vault.",
+    )
+    move_parser.add_argument("cage", help="Cage alias or opaque ID.")
+    move_dir = move_parser.add_mutually_exclusive_group(required=True)
+    move_dir.add_argument(
+        "--to-normal",
+        action="store_true",
+        help="Move a hidden vault cage out into normal unencrypted storage.",
+    )
+    move_dir.add_argument(
+        "--to-vault",
+        action="store_true",
+        help="Move a normal cage into the encrypted hidden vault.",
+    )
+
+    export_parser = subparsers.add_parser(
+        "export",
+        help="Export a cage's app/ files with normal filenames to a directory or .zip archive.",
+    )
+    export_parser.add_argument("cage", help="Cage alias or opaque ID.")
+    export_parser.add_argument(
+        "destination",
+        type=Path,
+        help="Output directory path or .zip file path (must not already exist).",
+    )
+    _add_locked_flag(export_parser)
 
     saves_parser = subparsers.add_parser(
         "saves",
@@ -544,6 +600,8 @@ def main(
     try:
         if args.command == "vault":
             return _handle_vault(args, vault)
+        if args.command == "move":
+            return _handle_move(args, normal_registry, vault)
         if args.command == "self-uninstall":
             return run_interactive_self_uninstall(
                 data_root=root,
@@ -617,6 +675,11 @@ def main(
             if args.command == "open-saves":
                 cage = registry.get_cage(args.cage)
                 return open_saves_shell(cage, locked=locked)
+            if args.command == "export":
+                cage = registry.get_cage(args.cage)
+                exported = export_cage_app(cage, args.destination)
+                print(f"Exported '{cage.config.alias}' app/ -> {exported}")
+                return 0
     except (
         RegistryError,
         ImportErrorBase,
@@ -719,17 +782,24 @@ def _open_registry(
 
 def _handle_vault(args: argparse.Namespace, vault: VaultManager) -> int:
     if args.vault_command == "init":
-        st = vault.init_vault()
+        mode = VaultAuthMode(args.auth)
+        st = vault.init_vault(auth_mode=mode)
         print("Initialized encrypted vault.")
         print(f"  Cipher dir: {st.cipher_dir}")
         print(f"  Mount dir:  {st.mount_dir} (ephemeral tmpfs, auto-locked on exit)")
-        print("  Master key: stored in Ubuntu Login Keyring (tracks Ubuntu password changes)")
+        auth_desc = (
+            "Ubuntu Login Keyring (tracks Ubuntu password changes)"
+            if st.auth_mode == VaultAuthMode.KEYRING
+            else "custom proton-cage passphrase (no keyring entry)"
+        )
+        print(f"  Auth mode:  {st.auth_mode.value} ({auth_desc})")
         return 0
 
     if args.vault_command == "status":
         st = vault.status()
         state = "UNLOCKED (mounted)" if st.mounted else ("LOCKED" if st.initialized else "NOT INIT")
         print(f"Vault status: {state}")
+        print(f"  Auth mode:  {st.auth_mode.value}")
         print(f"  Cipher dir: {st.cipher_dir}")
         print(f"  Mount dir:  {st.mount_dir}")
         return 0
@@ -743,7 +813,44 @@ def _handle_vault(args: argparse.Namespace, vault: VaultManager) -> int:
         with vault.unlocked() as vault_registry:
             return _handle_list(vault_registry, locked=True)
 
+    if args.vault_command == "set-auth":
+        target = VaultAuthMode(args.mode)
+        before = vault.status().auth_mode
+        st = vault.set_auth_mode(target)
+        if before == st.auth_mode:
+            print(f"Vault is already using '{st.auth_mode.value}' auth mode.")
+        elif st.auth_mode == VaultAuthMode.CUSTOM:
+            print("Switched vault to 'custom' passphrase mode (cleared Ubuntu Keyring entry).")
+        else:
+            print("Switched vault to 'keyring' mode (key stored in Ubuntu Login Keyring).")
+        return 0
+
+    if args.vault_command == "passwd":
+        vault.change_custom_password()
+        print("Updated custom vault passphrase.")
+        return 0
+
     return 2
+
+
+def _handle_move(
+    args: argparse.Namespace,
+    normal_registry: CageRegistry,
+    vault: VaultManager,
+) -> int:
+    with vault.unlocked() as vault_registry:
+        if args.to_normal:
+            moved = move_cage(vault_registry, normal_registry, args.cage)
+            print(
+                f"Moved '{moved.config.alias}' ({moved.config.id}) out of vault -> {moved.root_dir}"
+            )
+        else:
+            moved = move_cage(normal_registry, vault_registry, args.cage)
+            print(
+                f"Moved '{moved.config.alias}' ({moved.config.id}) into encrypted vault "
+                "(auto-locking on exit)."
+            )
+    return 0
 
 
 def _handle_saves(args: argparse.Namespace, registry: CageRegistry) -> int:
