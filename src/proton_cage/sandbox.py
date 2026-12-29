@@ -57,6 +57,7 @@ class SandboxError(ValueError):
 
 class DisplayMode(StrEnum):
     WAYLAND = "wayland"
+    XWAYLAND_ISOLATED = "xwayland-isolated"
     COMPAT = "compat"
     NONE = "none"
 
@@ -146,6 +147,7 @@ class SandboxSpec:
     env: Mapping[str, str] = field(default_factory=dict)
     allow_network: bool = False
     display_mode: DisplayMode = DisplayMode.WAYLAND
+    private_x11_display: str | None = None
     enable_gpu: bool = True
     enable_audio: bool = True
     chdir: str = "/home/cage"
@@ -257,7 +259,9 @@ def build_bwrap_argv(
             )
             env_vars["PULSE_SERVER"] = f"unix:{runtime_dir}/pulse/native"
 
-    _append_display_args(argv, env_vars, spec.display_mode, host, runtime_dir)
+    _append_display_args(
+        argv, env_vars, spec.display_mode, host, runtime_dir, spec.private_x11_display
+    )
 
     # Mount caller tmpfs overlays first so subsequent ro/rw binds layer cleanly on top.
     for tmpfs_dir in spec.tmpfs_dirs:
@@ -283,8 +287,23 @@ def _append_display_args(
     mode: DisplayMode,
     host: HostRuntimeContext,
     runtime_dir: str,
+    private_x11_display: str | None = None,
 ) -> None:
     if mode == DisplayMode.NONE:
+        return
+
+    if mode == DisplayMode.XWAYLAND_ISOLATED:
+        if not private_x11_display or not private_x11_display.startswith(":"):
+            raise SandboxError(
+                "DisplayMode.XWAYLAND_ISOLATED requires a private X11 display (e.g. ':1')."
+            )
+        display_num = private_x11_display.lstrip(":").split(".", 1)[0]
+        if not display_num.isdigit():
+            raise SandboxError(f"Invalid private X11 display identifier: {private_x11_display!r}")
+        # Bind ONLY the dedicated private Xwayland socket — never expose host /tmp/.X11-unix/X0.
+        socket_path = f"/tmp/.X11-unix/X{display_num}"
+        argv.extend(["--dir", "/tmp/.X11-unix", "--bind", socket_path, socket_path])
+        env_vars["DISPLAY"] = f":{display_num}"
         return
 
     if host.xdg_runtime_dir is not None and host.wayland_display:
@@ -294,6 +313,7 @@ def _append_display_args(
             env_vars["WAYLAND_DISPLAY"] = host.wayland_display
             if mode == DisplayMode.WAYLAND:
                 env_vars["PROTON_ENABLE_WAYLAND"] = "1"
+                env_vars["XDG_SESSION_TYPE"] = "wayland"
 
     if mode == DisplayMode.COMPAT:
         if "/tmp/.X11-unix" in host.existing_paths:

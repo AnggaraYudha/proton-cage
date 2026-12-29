@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import select
+import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -216,6 +219,7 @@ def build_proton_sandbox_spec(
     chdir_override: str | None = None,
     allow_network: bool = False,
     display_mode: DisplayMode = DisplayMode.WAYLAND,
+    private_x11_display: str | None = None,
     debug_log: bool = False,
 ) -> SandboxSpec:
     """Construct a `SandboxSpec` for direct Steam Proton execution with zero Steam footprint."""
@@ -284,6 +288,7 @@ def build_proton_sandbox_spec(
         env=env,
         allow_network=allow_network,
         display_mode=display_mode,
+        private_x11_display=private_x11_display,
         enable_gpu=display_mode != DisplayMode.NONE,
         enable_audio=display_mode != DisplayMode.NONE,
         chdir=chdir,
@@ -632,12 +637,75 @@ def exec_in_cage(
 def _resolve_display_mode(requested: DisplayMode, proton_build: ProtonBuild) -> DisplayMode:
     """Fall back cleanly when the chosen Proton build lacks native Wayland support."""
     if requested == DisplayMode.WAYLAND and not proton_supports_wayland(proton_build):
+        if shutil.which("gamescope"):
+            print(
+                f"Note: {proton_build.display_name} lacks native Wayland support; "
+                "using isolated gamescope display."
+            )
+            return DisplayMode.XWAYLAND_ISOLATED
         print(
             f"Note: {proton_build.display_name} does not advertise native Wayland support; "
             "using compat display."
         )
         return DisplayMode.COMPAT
     return requested
+
+
+@contextmanager
+def isolated_xwayland_display(
+    *,
+    geometry: str = "1280x720",
+    xwayland_bin: str | None = None,
+) -> Iterator[str]:
+    """Start a private standalone Xwayland window and terminate it cleanly on exit."""
+    binary = xwayland_bin or shutil.which("Xwayland")
+    if not binary:
+        raise RuntimeError(
+            "Xwayland binary not found for xwayland-isolated mode. "
+            "Install xwayland or gamescope, or use --display compat."
+        )
+
+    read_fd, write_fd = os.pipe()
+    os.set_inheritable(write_fd, True)
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            [
+                binary,
+                "-displayfd",
+                str(write_fd),
+                "-nolisten",
+                "tcp",
+                "-noreset",
+                "-geometry",
+                geometry,
+            ],
+            pass_fds=(write_fd,),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        os.close(write_fd)
+        write_fd = -1
+
+        ready, _, _ = select.select([read_fd], [], [], 10.0)
+        if not ready:
+            raise RuntimeError("Timed out waiting for private Xwayland display to start.")
+        raw = os.read(read_fd, 64).decode("utf-8", errors="replace").strip()
+        if not raw.isdigit():
+            stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            raise RuntimeError(f"Private Xwayland failed to initialize: {stderr.strip()}")
+        yield f":{raw}"
+    finally:
+        if write_fd != -1:
+            os.close(write_fd)
+        os.close(read_fd)
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
 
 
 def _launch_cage_once(
@@ -658,6 +726,54 @@ def _launch_cage_once(
         f"Launching '{cage.config.alias}' ({cage.config.id}) via {proton_build.display_name} "
         f"(network={'on' if allow_network else 'off'}, display={display_mode.value})"
     )
+
+    if display_mode == DisplayMode.XWAYLAND_ISOLATED:
+        gamescope_bin = shutil.which("gamescope")
+        if gamescope_bin and isinstance(runner, SubprocessExecutor):
+            # gamescope creates an isolated micro-compositor window and passes its private
+            # display socket cleanly to the wrapped bwrap command.
+            spec = build_proton_sandbox_spec(
+                proton_build=proton_build,
+                cage_home=cage.home_dir,
+                prefix_dir=cage.prefix_dir,
+                steam_stub_dir=cage.steam_stub_dir,
+                target_in_sandbox=target_in_sandbox,
+                target_args=tuple(target_args),
+                app_dir=cage.app_dir,
+                app_read_only=False,
+                extra_ro_binds=extra_ro_binds,
+                chdir_override=target_chdir,
+                allow_network=allow_network,
+                display_mode=DisplayMode.COMPAT,
+                debug_log=debug_log,
+            )
+            argv = [gamescope_bin, "--", *build_bwrap_argv(spec, host_ctx)]
+            started = time.monotonic()
+            rc = runner.run_interactive(argv)
+            return rc, time.monotonic() - started
+
+        with isolated_xwayland_display() as private_display:
+            spec = build_proton_sandbox_spec(
+                proton_build=proton_build,
+                cage_home=cage.home_dir,
+                prefix_dir=cage.prefix_dir,
+                steam_stub_dir=cage.steam_stub_dir,
+                target_in_sandbox=target_in_sandbox,
+                target_args=tuple(target_args),
+                app_dir=cage.app_dir,
+                app_read_only=False,
+                extra_ro_binds=extra_ro_binds,
+                chdir_override=target_chdir,
+                allow_network=allow_network,
+                display_mode=DisplayMode.XWAYLAND_ISOLATED,
+                private_x11_display=private_display,
+                debug_log=debug_log,
+            )
+            argv = build_bwrap_argv(spec, host_ctx)
+            started = time.monotonic()
+            rc = runner.run_interactive(argv)
+            return rc, time.monotonic() - started
+
     spec = build_proton_sandbox_spec(
         proton_build=proton_build,
         cage_home=cage.home_dir,

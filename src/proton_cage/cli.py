@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -42,7 +44,19 @@ from proton_cage.runner import (
     run_sandbox_probe,
 )
 from proton_cage.sandbox import DisplayMode, SandboxError
-from proton_cage.vault import VaultError, VaultManager
+from proton_cage.saves import (
+    SaveError,
+    create_checkpoint,
+    format_save_report,
+    inspect_saves,
+    list_checkpoints,
+    open_saves_shell,
+    restore_checkpoint,
+)
+from proton_cage.uninstall import run_interactive_self_uninstall
+from proton_cage.vault import VaultError, VaultManager, default_runtime_dir
+
+_DISPLAY_CHOICES = [mode.value for mode in DisplayMode]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -99,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     test_run.add_argument(
         "--display",
-        choices=[DisplayMode.WAYLAND.value, DisplayMode.COMPAT.value, DisplayMode.NONE.value],
+        choices=_DISPLAY_CHOICES,
         default=DisplayMode.WAYLAND.value,
         help="Display isolation strategy (default: wayland).",
     )
@@ -147,7 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     create_parser.add_argument(
         "--display",
-        choices=[DisplayMode.WAYLAND.value, DisplayMode.COMPAT.value, DisplayMode.NONE.value],
+        choices=_DISPLAY_CHOICES,
         default=None,
         help="Default display isolation mode for this cage.",
     )
@@ -184,7 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     config_parser.add_argument(
         "--display",
-        choices=[DisplayMode.WAYLAND.value, DisplayMode.COMPAT.value, DisplayMode.NONE.value],
+        choices=_DISPLAY_CHOICES,
         default=None,
         help="Set default display isolation strategy.",
     )
@@ -206,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--proton", default=None, help="One-off Steam Proton build override.")
     run_parser.add_argument(
         "--display",
-        choices=[DisplayMode.WAYLAND.value, DisplayMode.COMPAT.value, DisplayMode.NONE.value],
+        choices=_DISPLAY_CHOICES,
         default=None,
         help="One-off display mode override.",
     )
@@ -214,6 +228,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--debug",
         action="store_true",
         help="Write a Proton debug log (steam-0.log) inside the cage's prefix/ directory.",
+    )
+    run_parser.add_argument(
+        "--detach",
+        "-d",
+        action="store_true",
+        help=(
+            "Detach into a background supervisor so you can close the terminal (still auto-locks)."
+        ),
     )
     _add_locked_flag(run_parser)
     run_parser.add_argument(
@@ -262,7 +284,7 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser.add_argument("--proton", default=None, help="Pin a Steam Proton build.")
     import_parser.add_argument(
         "--display",
-        choices=[DisplayMode.WAYLAND.value, DisplayMode.COMPAT.value, DisplayMode.NONE.value],
+        choices=_DISPLAY_CHOICES,
         default=None,
         help="Default display isolation mode for this cage.",
     )
@@ -295,7 +317,7 @@ def build_parser() -> argparse.ArgumentParser:
     install_parser.add_argument("--proton", default=None, help="One-off Proton build override.")
     install_parser.add_argument(
         "--display",
-        choices=[DisplayMode.WAYLAND.value, DisplayMode.COMPAT.value, DisplayMode.NONE.value],
+        choices=_DISPLAY_CHOICES,
         default=None,
     )
     install_parser.add_argument("--debug", action="store_true", help="Write Proton debug log.")
@@ -323,7 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     exec_parser.add_argument("--proton", default=None, help="One-off Proton build override.")
     exec_parser.add_argument(
         "--display",
-        choices=[DisplayMode.WAYLAND.value, DisplayMode.COMPAT.value, DisplayMode.NONE.value],
+        choices=_DISPLAY_CHOICES,
         default=None,
     )
     exec_parser.add_argument("--debug", action="store_true", help="Write Proton debug log.")
@@ -342,6 +364,68 @@ def build_parser() -> argparse.ArgumentParser:
     vault_sub.add_parser("status", help="Show vault initialization and mount state.")
     vault_sub.add_parser("list", help="Authenticate, list hidden vault cages, and auto-lock.")
     vault_sub.add_parser("lock", help="Explicitly unmount/lock the vault if currently mounted.")
+
+    saves_parser = subparsers.add_parser(
+        "saves",
+        help="Auto-discover save locations inside a cage (or pin a custom saves_path).",
+    )
+    saves_parser.add_argument("cage", help="Cage alias or opaque ID.")
+    saves_parser.add_argument(
+        "--pin",
+        default=None,
+        help="Pin a cage-relative save path (starting with app/ or prefix/) in cage.toml.",
+    )
+    _add_locked_flag(saves_parser)
+
+    cp_parser = subparsers.add_parser(
+        "checkpoint",
+        help="Save, list, or restore in-cage save-file checkpoints (encrypted for locked cages).",
+    )
+    cp_sub = cp_parser.add_subparsers(dest="cp_command", required=True)
+
+    cp_save = cp_sub.add_parser("save", help="Snapshot save files into <cage>/checkpoints/.")
+    cp_save.add_argument("cage", help="Cage alias or opaque ID.")
+    cp_save.add_argument("label", nargs="?", default=None, help="Optional checkpoint label.")
+    _add_locked_flag(cp_save)
+
+    cp_list = cp_sub.add_parser("list", help="List saved checkpoints for a cage.")
+    cp_list.add_argument("cage", help="Cage alias or opaque ID.")
+    _add_locked_flag(cp_list)
+
+    cp_restore = cp_sub.add_parser("restore", help="Restore a saved checkpoint back into the cage.")
+    cp_restore.add_argument("cage", help="Cage alias or opaque ID.")
+    cp_restore.add_argument(
+        "target",
+        nargs="?",
+        default="latest",
+        help="Checkpoint name, label, or 'latest' (default: latest).",
+    )
+    _add_locked_flag(cp_restore)
+
+    open_saves_parser = subparsers.add_parser(
+        "open-saves",
+        help="Open an interactive shell at the cage's save directory (auto-locks on exit).",
+    )
+    open_saves_parser.add_argument("cage", help="Cage alias or opaque ID.")
+    _add_locked_flag(open_saves_parser)
+
+    self_uninstall = subparsers.add_parser(
+        "self-uninstall",
+        help="Transparently uninstall proton-cage (CLI only, export saves + wipe, or full wipe).",
+    )
+    self_uninstall.add_argument(
+        "--mode",
+        choices=["cli-only", "export-and-wipe", "wipe"],
+        default=None,
+        help="Uninstall mode (prompts interactively if omitted).",
+    )
+    self_uninstall.add_argument(
+        "--export-dir",
+        type=Path,
+        default=None,
+        help="Destination folder for archived saves when using --mode export-and-wipe.",
+    )
+    self_uninstall.add_argument("--yes", "-y", action="store_true", help="Skip confirmation.")
     return parser
 
 
@@ -394,6 +478,17 @@ def main(
     try:
         if args.command == "vault":
             return _handle_vault(args, vault)
+        if args.command == "self-uninstall":
+            return run_interactive_self_uninstall(
+                data_root=root,
+                runtime_dir=default_runtime_dir(),
+                mode=args.mode,
+                export_dir=args.export_dir,
+                yes=args.yes,
+                input_fn=input_fn,
+                is_tty=is_tty,
+                vault_manager=vault,
+            )
 
         locked = bool(getattr(args, "locked", False))
         with _open_registry(locked, normal_registry, vault) as registry:
@@ -410,6 +505,10 @@ def main(
             if args.command == "run":
                 cage = registry.get_cage(args.cage)
                 extra_args = _strip_remainder_separator(args.exe_args)
+                if args.detach:
+                    return _handle_detached_run(
+                        args, cage, global_cfg, extra_args, locked=locked, executor=executor
+                    )
                 return run_cage(
                     cage,
                     global_config=global_cfg,
@@ -445,10 +544,18 @@ def main(
                     extra_args=extra_args,
                     executor=executor,
                 )
+            if args.command == "saves":
+                return _handle_saves(args, registry)
+            if args.command == "checkpoint":
+                return _handle_checkpoint(args, registry)
+            if args.command == "open-saves":
+                cage = registry.get_cage(args.cage)
+                return open_saves_shell(cage, locked=locked)
     except (
         RegistryError,
         ImportErrorBase,
         VaultError,
+        SaveError,
         ValueError,
         FileNotFoundError,
         RuntimeError,
@@ -571,6 +678,120 @@ def _handle_vault(args: argparse.Namespace, vault: VaultManager) -> int:
             return _handle_list(vault_registry, locked=True)
 
     return 2
+
+
+def _handle_saves(args: argparse.Namespace, registry: CageRegistry) -> int:
+    if args.pin:
+        updated = registry.update_config(args.cage, saves_path=args.pin)
+        print(f"Pinned saves_path for '{updated.config.alias}' -> {updated.config.saves_path}")
+        return 0
+    cage = registry.get_cage(args.cage)
+    report = inspect_saves(cage)
+    print(format_save_report(report))
+    return 0
+
+
+def _handle_checkpoint(args: argparse.Namespace, registry: CageRegistry) -> int:
+    cage = registry.get_cage(args.cage)
+    if args.cp_command == "save":
+        info = create_checkpoint(cage, label=args.label)
+        print(f"Saved checkpoint '{info.name}' for '{cage.config.alias}'")
+        print(f"  Label: {info.label}")
+        print(f"  Files: {info.file_count} ({format_bytes(info.total_bytes)})")
+        return 0
+
+    if args.cp_command == "list":
+        items = list_checkpoints(cage)
+        if not items:
+            print(f"No checkpoints saved for '{cage.config.alias}'.")
+            return 0
+        print(f"{'NAME':<32s} {'LABEL':<18s} {'FILES':<7s} {'SIZE':<10s} CREATED")
+        for cp in items:
+            print(
+                f"{cp.name:<32s} {cp.label:<18s} {cp.file_count:<7d} "
+                f"{format_bytes(cp.total_bytes):<10s} {cp.created_at}"
+            )
+        return 0
+
+    if args.cp_command == "restore":
+        restored = restore_checkpoint(cage, args.target)
+        print(
+            f"Restored checkpoint '{restored.name}' ({restored.file_count} files) "
+            f"into '{cage.config.alias}'."
+        )
+        return 0
+
+    return 2
+
+
+def _handle_detached_run(
+    args: argparse.Namespace,
+    cage: CageRecord,
+    global_cfg: GlobalConfig,
+    extra_args: list[str],
+    *,
+    locked: bool,
+    executor: CommandExecutor | None,
+) -> int:
+    if not cage.config.main_exe:
+        raise ValueError(f"Cage '{cage.config.alias}' has no main_exe configured.")
+
+    log_path = cage.prefix_dir / "detached.log"
+    if not locked:
+        cmd: list[str] = [sys.executable, "-m", "proton_cage.cli", "run", cage.config.id]
+        if args.network is True:
+            cmd.append("--net")
+        elif args.network is False:
+            cmd.append("--offline")
+        if args.proton:
+            cmd.extend(["--proton", args.proton])
+        if args.display:
+            cmd.extend(["--display", args.display])
+        if args.debug:
+            cmd.append("--debug")
+        if extra_args:
+            cmd.extend(["--", *extra_args])
+
+        with open(log_path, "wb") as log_fh:
+            proc = subprocess.Popen(
+                cmd,
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+            )
+        print(f"Detached '{cage.config.alias}' (PID {proc.pid}). Log: {log_path}")
+        return 0
+
+    # For locked cages, fork after vault authentication so the detached child retains ownership
+    # of the VaultManager context manager and auto-locks once the game exits.
+    pid = os.fork()
+    if pid > 0:
+        print(
+            f"Detached locked cage '{cage.config.alias}' (PID {pid}); "
+            f"vault will auto-lock when it exits. Log: {log_path}"
+        )
+        os._exit(0)
+
+    os.setsid()
+    devnull_fd = os.open(os.devnull, os.O_RDONLY)
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.dup2(devnull_fd, 0)
+    os.dup2(log_fd, 1)
+    os.dup2(log_fd, 2)
+    os.close(devnull_fd)
+    os.close(log_fd)
+
+    return run_cage(
+        cage,
+        global_config=global_cfg,
+        network_override=args.network,
+        proton_override=args.proton,
+        display_override=DisplayMode(args.display) if args.display else None,
+        debug_log=args.debug,
+        extra_args=extra_args,
+        executor=executor,
+    )
 
 
 def _handle_config(args: argparse.Namespace, registry: CageRegistry) -> int:

@@ -106,6 +106,28 @@ class SandboxBuilderTests(unittest.TestCase):
         self.assertIn("/home/cage/.Xauthority", argv)
         self.assertNotIn("PROTON_ENABLE_WAYLAND", argv)
 
+    def test_xwayland_isolated_binds_only_private_socket_never_host_x0(self) -> None:
+        spec = SandboxSpec(
+            cage_home=Path("/data/home"),
+            command=("/usr/bin/true",),
+            display_mode=DisplayMode.XWAYLAND_ISOLATED,
+            private_x11_display=":7",
+        )
+        argv = build_bwrap_argv(spec, _sample_host_ctx())
+        self.assertIn("/tmp/.X11-unix/X7", argv)
+        self.assertIn(":7", argv)
+        self.assertNotIn("/run/user/1000/wayland-0", argv)
+        self.assertNotIn("/home/cage/.Xauthority", argv)
+
+        bad_spec = SandboxSpec(
+            cage_home=Path("/data/home"),
+            command=("/usr/bin/true",),
+            display_mode=DisplayMode.XWAYLAND_ISOLATED,
+            private_x11_display=None,
+        )
+        with self.assertRaises(SandboxError):
+            build_bwrap_argv(bad_spec, _sample_host_ctx())
+
     def test_none_display_mode_binds_no_display_sockets(self) -> None:
         spec = SandboxSpec(
             cage_home=Path("/data/home"),

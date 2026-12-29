@@ -49,13 +49,17 @@ Available now (more commands are added each milestone):
 | `proton-cage list` | List configured cages with alias, opaque ID, network, display, Proton, and main `.exe` |
 | `proton-cage rename <cage> <new-alias>` | Rename a cage's display alias without modifying its opaque directory |
 | `proton-cage config <cage> [--net on\|off]` | View or update saved per-cage defaults (`--net`, `--proton`, `--display`, `--main-exe`) |
-| `proton-cage run <cage> [--net \| --offline]` | Launch a persistent cage inside its sandboxed Steam Proton environment |
+| `proton-cage run <cage> [--net \| --offline] [--detach]` | Launch a persistent cage inside its sandboxed Steam Proton environment (`-d` detaches so you can close the terminal) |
 | `proton-cage import <archive_or_dir> [--name ALIAS]` | Preview archive contents (blocking Zip-Slip/symlinks) and extract inside `bwrap` |
 | `proton-cage install <cage> <setup.exe> [--mount-ro DIR]` | Run an installer inside a cage (optional RO mount) and auto-detect newly installed `.exe`s |
 | `proton-cage exec <cage> <any.exe> [--mount-ro DIR]` | Run arbitrary `.exe`s (redistributables, patchers, tools) inside an existing cage |
+| `proton-cage saves <cage> [--pin REL_PATH]` | Auto-discover save folders (Wine prefix + `app/`) & recent files, or pin `saves_path` |
+| `proton-cage checkpoint {save \| list \| restore} <cage>` | Create, list, or restore in-cage save snapshots (encrypted for `--locked` cages) |
+| `proton-cage open-saves <cage>` | Open an interactive shell inside the cage's save folder (auto-locks vault on `exit`) |
 | `proton-cage vault {init \| status \| list \| lock}` | Initialize, inspect, list, or lock the optional `gocryptfs` encrypted vault |
-| `proton-cage <cmd> --locked` (`-L`) | Run any cage command (`create`, `list`, `import`, `install`, `exec`, `run`, `rename`, `config`, `remove`) inside the encrypted vault with auto-lock on exit |
+| `proton-cage <cmd> --locked` (`-L`) | Run any cage/save command inside the encrypted vault with auto-lock on exit |
 | `proton-cage remove <cage> [--keep-saves \| --wipe]` | Show disk usage & detected saves, then archive saves or completely wipe the cage |
+| `proton-cage self-uninstall` | Transparently uninstall `proton-cage` (CLI only, export saves + wipe, or complete wipe) |
 
 ## Uninstallation
 

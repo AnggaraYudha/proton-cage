@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Delegates to `proton-cage self-uninstall` when available so CLI and script stay identical.
+if command -v proton-cage >/dev/null 2>&1; then
+    exec proton-cage self-uninstall "$@"
+fi
+
 BIN_PATH="${HOME}/.local/bin/proton-cage"
 DATA_DIR="${HOME}/.local/share/proton-cage"
 APP_DIR="${DATA_DIR}/app"
@@ -11,10 +16,11 @@ echo "  1. CLI wrapper:   ${BIN_PATH}"
 echo "  2. App code:      ${APP_DIR}"
 echo "  3. User data:     ${DATA_DIR} (config, cages, archived-saves, vault)"
 echo "  4. Runtime dir:   ${RUNTIME_DIR}"
+echo "  5. Keyring entry: service=proton-cage, account=vault-master-key"
 echo ""
 echo "Choose uninstall mode:"
 echo "  [1] Remove CLI only (keep all cages, saves, config, and vault)"
-echo "  [2] Complete wipe (remove CLI, app code, runtime dir, and ALL data)"
+echo "  [2] Complete wipe (remove CLI, app code, runtime dir, keyring key, and ALL data)"
 echo "  [q] Cancel"
 read -rp "Selection [1/2/q]: " choice
 
