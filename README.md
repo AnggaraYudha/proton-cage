@@ -43,6 +43,8 @@ Available now (more commands are added each milestone):
 | `proton-cage --help` | Show CLI usage and available subcommands |
 | `proton-cage --version` | Print installed version |
 | `proton-cage doctor` | Verify `bwrap`, display session, Steam Proton, and optional tools |
+| `proton-cage probe [--net]` | Run live in-sandbox isolation checks (`/home`, `.ssh`, env, webcam, `/usr` RO, network) |
+| `proton-cage test-run [exe \| --cmd-smoke]` | Run a Windows `.exe` (or built-in `cmd.exe` smoke test) in a temporary sandboxed Proton prefix |
 
 ## Uninstallation
 

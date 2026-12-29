@@ -15,6 +15,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
+from proton_cage.proton import discover_steam_environment, find_steam_root
+
 
 class CheckStatus(StrEnum):
     OK = "OK"
@@ -55,12 +57,6 @@ class HostProbe(Protocol):
 class SystemHostProbe:
     """Concrete adapter inspecting the real Linux host."""
 
-    _STEAM_CANDIDATES = (
-        Path(".local/share/Steam"),
-        Path(".steam/steam"),
-        Path(".steam/debian-installation"),
-    )
-
     def python_version(self) -> tuple[int, int, int]:
         v = sys.version_info
         return (v.major, v.minor, v.micro)
@@ -100,31 +96,15 @@ class SystemHostProbe:
         return os.environ.get("XDG_SESSION_TYPE", "unknown").lower()
 
     def find_steam_root(self) -> Path | None:
-        home = Path.home()
-        for rel in self._STEAM_CANDIDATES:
-            candidate = (home / rel).resolve()
-            if (candidate / "steamapps").is_dir():
-                return candidate
-        return None
+        return find_steam_root()
 
     def list_proton_builds(self, steam_root: Path) -> list[str]:
-        builds: list[str] = []
-        common_dir = steam_root / "steamapps" / "common"
-        if common_dir.is_dir():
-            for entry in sorted(common_dir.iterdir()):
-                if entry.is_dir() and (entry / "proton").is_file():
-                    builds.append(entry.name)
-
-        compat_dir = steam_root / "compatibilitytools.d"
-        if compat_dir.is_dir():
-            for entry in sorted(compat_dir.iterdir()):
-                if entry.is_dir() and (entry / "proton").is_file():
-                    builds.append(f"{entry.name} (custom)")
-        return builds
+        env = discover_steam_environment(steam_root)
+        return [b.display_name for b in env.proton_builds]
 
     def has_sniper_runtime(self, steam_root: Path) -> bool:
-        sniper = steam_root / "steamapps" / "common" / "SteamLinuxRuntime_sniper"
-        return (sniper / "_v2-entry-point").is_file() or sniper.is_dir()
+        env = discover_steam_environment(steam_root)
+        return env.sniper_runtime is not None
 
 
 def run_doctor(probe: HostProbe) -> DoctorReport:

@@ -1,13 +1,14 @@
 # Development Progress
 
 ## CompletedSlices
-- **Milestone 0:** Repo scaffolding (`pyproject.toml`, `AGENTS.md`, `docs/threat-model.md`, ADR 0001, `install.sh`/`uninstall.sh`, CI) + `proton-cage doctor` (Ports & Adapters + 8 unit tests).
+- **Milestone 0:** Repo scaffolding (`pyproject.toml`, `AGENTS.md`, `docs/threat-model.md`, ADR 0001, `install.sh`/`uninstall.sh`, CI) + `proton-cage doctor` (8 unit tests).
+- **Milestone 1 (Walking Skeleton):** `proton.py` (multi-library `libraryfolders.vdf` + Proton discovery), `sandbox.py` (pure fail-closed `bwrap` builder), `runner.py` (`probe` isolation self-test + ephemeral `test-run`), ADR 0002.
 
 ## ActiveSlice
-- Ready for user verification + Milestone 0 commit, then Milestone 1.
+- Milestone 1 live spike verified (`probe` 6/6, `Proton - Experimental` 11.0-100 + `fsync`); ready for Milestone 1 commit.
 
 ## NextSlice
-- **Milestone 1 (Walking Skeleton):** Steam Proton + Sniper discovery (`proton.py`), pure `bwrap` command builder (`sandbox.py`), empirical Steam Linux Runtime 3.0 spike (`docs/adr/0002-proton-sandbox-runtime.md`), and sandbox escape verification test.
+- **Milestone 2:** Persistent cages (`c_<id>`), `cage.toml` config, `create`, `list`, `rename`, `config`, `run`, and transparent `remove` (with save archival vs. wipe).
 
 ## KnownIssues
 - None yet.
