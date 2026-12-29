@@ -11,7 +11,9 @@ from pathlib import Path
 from proton_cage import cli
 from proton_cage.registry import CageRegistry
 from proton_cage.saves import (
+    PRE_RESTORE_NAME,
     create_checkpoint,
+    delete_checkpoint,
     format_save_report,
     inspect_saves,
     list_checkpoints,
@@ -83,6 +85,14 @@ class SavesAndUninstallTests(unittest.TestCase):
             prefix_save.parent.mkdir(parents=True)
             prefix_save.write_text("hp=100", encoding="utf-8")
 
+            # Also seed bloat subdirectories (Logs, Crashes, ShaderCache) that must be skipped.
+            bloat_log = prefix_save.parent.parent / "Logs" / "huge.log"
+            bloat_log.parent.mkdir(parents=True)
+            bloat_log.write_text("log noise" * 100, encoding="utf-8")
+            bloat_crash = prefix_save.parent.parent / "Crashes" / "dump.dmp"
+            bloat_crash.parent.mkdir(parents=True)
+            bloat_crash.write_bytes(b"dump")
+
             app_save = cage.app_dir / "Saves" / "profile.json"
             app_save.parent.mkdir(parents=True)
             app_save.write_text('{"level": 5}', encoding="utf-8")
@@ -95,7 +105,7 @@ class SavesAndUninstallTests(unittest.TestCase):
             self.assertIn("app/Saves", rendered)
             self.assertIn("MyRPG", rendered)
 
-            # Save a checkpoint, corrupt the live saves, then restore cleanly.
+            # Save a checkpoint: bloat Logs/ and Crashes/ are excluded (only 2 real save files).
             cp = create_checkpoint(cage, label="Before Boss")
             self.assertEqual(cp.file_count, 2)
             self.assertEqual(len(list_checkpoints(cage)), 1)
@@ -103,10 +113,28 @@ class SavesAndUninstallTests(unittest.TestCase):
             prefix_save.write_text("hp=0", encoding="utf-8")
             app_save.write_text('{"level": 1}', encoding="utf-8")
 
-            restored = restore_checkpoint(cage, "Before Boss")
+            # Restore updates single rolling `pre-restore` backup.
+            restored, backup = restore_checkpoint(cage, "Before Boss")
             self.assertEqual(restored.name, cp.name)
+            self.assertIsNotNone(backup)
+            assert backup is not None
+            self.assertEqual(backup.name, PRE_RESTORE_NAME)
             self.assertEqual(prefix_save.read_text(encoding="utf-8"), "hp=100")
             self.assertEqual(app_save.read_text(encoding="utf-8"), '{"level": 5}')
+
+            # Repeated boss retries keep ONLY 1 rolling `pre-restore` slot (zero clutter).
+            prefix_save.write_text("hp=50", encoding="utf-8")
+            restore_checkpoint(cage, "Before Boss")
+            pre_restores = [c for c in list_checkpoints(cage) if c.name == PRE_RESTORE_NAME]
+            self.assertEqual(len(pre_restores), 1)
+
+            # Restoring `pre-restore` recovers the overwritten state safely without self-clobber.
+            restore_checkpoint(cage, PRE_RESTORE_NAME)
+            self.assertEqual(prefix_save.read_text(encoding="utf-8"), "hp=50")
+
+            # Deleting checkpoints removes them cleanly.
+            delete_checkpoint(cage, PRE_RESTORE_NAME)
+            self.assertEqual(len(list_checkpoints(cage)), 1)
 
             # Shell directory resolves to the discovered save location.
             self.assertEqual(resolve_saves_shell_dir(cage).name, "MyRPG")
@@ -144,11 +172,15 @@ class SavesAndUninstallTests(unittest.TestCase):
                     cli.main(["checkpoint", "list", "PinnedDemo"], data_root=data_dir), 0
                 )
                 self.assertEqual(
-                    cli.main(["checkpoint", "restore", "PinnedDemo", "latest"], data_root=data_dir),
+                    cli.main(
+                        ["checkpoint", "restore", "PinnedDemo", "latest", "--no-backup"],
+                        data_root=data_dir,
+                    ),
                     0,
                 )
             self.assertIn("act1", buf.getvalue())
             self.assertEqual(save_file.read_text(encoding="utf-8"), "v1")
+            self.assertFalse((cage.checkpoints_dir / PRE_RESTORE_NAME).exists())
 
     def test_self_uninstall_export_and_wipe_clears_keyring_and_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

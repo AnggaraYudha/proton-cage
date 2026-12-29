@@ -22,6 +22,23 @@ from proton_cage.registry import (
 
 # Common folder names used by portable Windows apps that write saves inside `app/`.
 _APP_SAVE_DIR_NAMES = frozenset({"save", "saves", "saved", "savegames", "savedata", "userdata"})
+# Cache, log, and crash-dump subdirectories skipped during auto-checkpoints to avoid disk bloat.
+_IGNORED_CHECKPOINT_SUBDIRS = frozenset(
+    {
+        "cache",
+        "caches",
+        "code cache",
+        "crashdumps",
+        "crashes",
+        "gpucache",
+        "logs",
+        "shadercache",
+        "temp",
+        "tmp",
+        "webcache",
+    }
+)
+PRE_RESTORE_NAME = "pre-restore"
 _MAX_RECENT_FILE_BYTES = 50 * 1024 * 1024
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
@@ -116,6 +133,17 @@ def create_checkpoint(cage: CageRecord, label: str | None = None) -> CheckpointI
     slug = _SLUG_RE.sub("-", clean_label).strip("-").lower() or "checkpoint"
     cp_name = f"{stamp}_{slug}"
     cp_dir = cage.checkpoints_dir / cp_name
+    return _write_checkpoint_dir(cage, cp_dir, cp_name, clean_label, sources, now)
+
+
+def _write_checkpoint_dir(
+    cage: CageRecord,
+    cp_dir: Path,
+    cp_name: str,
+    clean_label: str,
+    sources: list[Path],
+    now: datetime,
+) -> CheckpointInfo:
     cp_dir.mkdir(parents=True, exist_ok=False)
     os.chmod(cp_dir, 0o700)
 
@@ -130,7 +158,7 @@ def create_checkpoint(cage: CageRecord, label: str | None = None) -> CheckpointI
         dest = data_root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         if src.is_dir():
-            shutil.copytree(src, dest, dirs_exist_ok=True)
+            shutil.copytree(src, dest, dirs_exist_ok=True, ignore=_ignore_checkpoint_bloat)
             for copied in dest.rglob("*"):
                 if copied.is_file():
                     file_count += 1
@@ -167,7 +195,9 @@ def list_checkpoints(cage: CageRecord) -> list[CheckpointInfo]:
     if not cage.checkpoints_dir.is_dir():
         return []
     items: list[CheckpointInfo] = []
-    for entry in sorted(cage.checkpoints_dir.iterdir(), reverse=True):
+    for entry in cage.checkpoints_dir.iterdir():
+        if entry.name.startswith("."):
+            continue
         meta_path = entry / "checkpoint.toml"
         if not entry.is_dir() or not meta_path.is_file():
             continue
@@ -184,50 +214,116 @@ def list_checkpoints(cage: CageRecord) -> list[CheckpointInfo]:
                 path=entry,
             )
         )
+    items.sort(key=lambda cp: (cp.created_at, cp.name), reverse=True)
     return items
 
 
-def restore_checkpoint(cage: CageRecord, selector: str) -> CheckpointInfo:
-    """Restore a checkpoint (by exact name, label, or `'latest'`) back into the cage."""
+def restore_checkpoint(
+    cage: CageRecord,
+    selector: str,
+    *,
+    create_backup: bool = True,
+) -> tuple[CheckpointInfo, CheckpointInfo | None]:
+    """Restore a checkpoint back into the cage, optionally updating the rolling `pre-restore` slot.
+
+    Staging `pre-restore` in a temp sibling directory and swapping after the restore completes
+    ensures even `restore <cage> pre-restore` never clobbers its own source and can toggle cleanly.
+    """
+    chosen = _find_checkpoint(cage, selector)
+
+    staging_dir: Path | None = None
+    staged_info: CheckpointInfo | None = None
+    if create_backup:
+        live_sources = [
+            cage.root_dir / validate_cage_relative_path(rel)
+            for rel in chosen.source_paths
+            if (cage.root_dir / validate_cage_relative_path(rel)).exists()
+        ]
+        if live_sources:
+            staging_dir = cage.checkpoints_dir / f".{PRE_RESTORE_NAME}.staging"
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir)
+            staged_info = _write_checkpoint_dir(
+                cage,
+                staging_dir,
+                PRE_RESTORE_NAME,
+                PRE_RESTORE_NAME,
+                live_sources,
+                datetime.now(UTC),
+            )
+
+    try:
+        files_root = chosen.path / "files"
+        for rel in chosen.source_paths:
+            validated = validate_cage_relative_path(rel)
+            src = files_root / validated
+            dest = cage.root_dir / validated
+            if not src.exists():
+                continue
+            if src.is_dir():
+                if dest.exists():
+                    shutil.rmtree(dest)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, dest)
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+    except BaseException:
+        if staging_dir is not None and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    backup_info: CheckpointInfo | None = None
+    if staging_dir is not None and staged_info is not None:
+        final_backup = cage.checkpoints_dir / PRE_RESTORE_NAME
+        if final_backup.exists():
+            shutil.rmtree(final_backup)
+        staging_dir.rename(final_backup)
+        backup_info = CheckpointInfo(
+            name=PRE_RESTORE_NAME,
+            label=PRE_RESTORE_NAME,
+            created_at=staged_info.created_at,
+            source_paths=staged_info.source_paths,
+            file_count=staged_info.file_count,
+            total_bytes=staged_info.total_bytes,
+            path=final_backup,
+        )
+
+    return chosen, backup_info
+
+
+def delete_checkpoint(cage: CageRecord, selector: str) -> CheckpointInfo:
+    """Permanently delete a saved checkpoint by exact name or label."""
+    chosen = _find_checkpoint(cage, selector)
+    shutil.rmtree(chosen.path)
+    return chosen
+
+
+def _find_checkpoint(cage: CageRecord, selector: str) -> CheckpointInfo:
     checkpoints = list_checkpoints(cage)
     if not checkpoints:
         raise SaveError(f"No checkpoints exist for '{cage.config.alias}'.")
 
-    chosen: CheckpointInfo | None = None
     if selector == "latest":
-        chosen = checkpoints[0]
-    else:
-        for cp in checkpoints:
-            if cp.name == selector or cp.label == selector:
-                chosen = cp
-                break
-        if chosen is None:
-            lowered = selector.lower()
-            for cp in checkpoints:
-                if cp.label.lower() == lowered or cp.name.lower().endswith(f"_{lowered}"):
-                    chosen = cp
-                    break
+        return checkpoints[0]
+    for cp in checkpoints:
+        if cp.name == selector or cp.label == selector:
+            return cp
+    lowered = selector.lower()
+    for cp in checkpoints:
+        if cp.label.lower() == lowered or cp.name.lower().endswith(f"_{lowered}"):
+            return cp
+    raise SaveError(f"Checkpoint {selector!r} not found for '{cage.config.alias}'.")
 
-    if chosen is None:
-        raise SaveError(f"Checkpoint {selector!r} not found for '{cage.config.alias}'.")
 
-    files_root = chosen.path / "files"
-    for rel in chosen.source_paths:
-        validated = validate_cage_relative_path(rel)
-        src = files_root / validated
-        dest = cage.root_dir / validated
-        if not src.exists():
-            continue
-        if src.is_dir():
-            if dest.exists():
-                shutil.rmtree(dest)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(src, dest)
-        else:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dest)
-
-    return chosen
+def _ignore_checkpoint_bloat(directory: str, names: list[str]) -> set[str]:
+    """Skip cache, log, and crash-dump subdirectories during checkpoint copying."""
+    parent = Path(directory)
+    ignored: set[str] = set()
+    for name in names:
+        if name.lower() in _IGNORED_CHECKPOINT_SUBDIRS and (parent / name).is_dir():
+            ignored.add(name)
+    return ignored
 
 
 def resolve_saves_shell_dir(cage: CageRecord) -> Path:

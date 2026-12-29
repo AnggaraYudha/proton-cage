@@ -47,6 +47,7 @@ from proton_cage.sandbox import DisplayMode, SandboxError
 from proton_cage.saves import (
     SaveError,
     create_checkpoint,
+    delete_checkpoint,
     format_save_report,
     inspect_saves,
     list_checkpoints,
@@ -58,9 +59,59 @@ from proton_cage.vault import VaultError, VaultManager, default_runtime_dir
 
 _DISPLAY_CHOICES = [mode.value for mode in DisplayMode]
 
+_GROUPED_COMMANDS_HELP = """
+command groups:
+  Diagnostics & Quick Testing:
+    doctor              Check host sandboxing, Steam Proton, and optional dependencies
+    probe               Run a live in-sandbox security self-test verifying host isolation
+    test-run            Run a Windows .exe (or --cmd-smoke) in a temporary Proton sandbox
+
+  Cage Management:
+    create              Create a persistent isolated cage with an opaque on-disk ID
+    list                List configured cages (pass --locked / -L for hidden vault cages)
+    rename              Rename a cage's display alias without moving its directory
+    config              View or update saved cage defaults (network, Proton, display, main_exe)
+    remove              Preview disk usage/saves, then archive saves or wipe the cage
+
+  Importing, Installing & Running:
+    import              Preview archive (.zip/.7z/.rar) or dir and extract inside bwrap
+    install             Run an installer (optional --mount-ro) and auto-detect new .exe files
+    exec                Run any .exe (redistributables, patchers, tools) inside a cage
+    run                 Launch a cage's main .exe (supports --detach / -d)
+
+  Saves & Checkpoints:
+    saves               Auto-discover save folders & recent files, or pin saves_path
+    checkpoint          Save, list, restore (with rolling pre-restore), or delete snapshots
+    open-saves          Open a shell at the cage's save folder (auto-locks vault on exit)
+
+  Encrypted Vault & Uninstall:
+    vault               Manage the optional gocryptfs vault (init, status, list, lock)
+    self-uninstall      Transparently uninstall proton-cage (CLI only, export + wipe, or wipe)
+
+Run 'proton-cage <command> --help' for command-specific options.
+Pass --locked (-L) on cage, installer, and save commands to operate inside the encrypted vault.
+"""
+
+
+class _RootArgumentParser(argparse.ArgumentParser):
+    """Top-level parser rendering grouped subcommands instead of a flat list."""
+
+    def format_help(self) -> str:
+        formatter = self._get_formatter()
+        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
+        formatter.add_text(self.description)
+        for group in self._action_groups:
+            if group.title == "positional arguments":
+                continue
+            formatter.start_section(group.title)
+            formatter.add_text(group.description)
+            formatter.add_arguments(group._group_actions)
+            formatter.end_section()
+        return formatter.format_help() + _GROUPED_COMMANDS_HELP
+
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _RootArgumentParser(
         prog="proton-cage",
         description="Lightweight bubblewrap sandbox runner for Steam Proton on Ubuntu.",
     )
@@ -70,7 +121,12 @@ def build_parser() -> argparse.ArgumentParser:
         version=f"%(prog)s {__version__}",
     )
 
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(
+        dest="command",
+        required=True,
+        metavar="<command>",
+        parser_class=argparse.ArgumentParser,
+    )
     subparsers.add_parser(
         "doctor",
         help="Check host sandboxing, Steam Proton, and optional vault dependencies.",
@@ -400,7 +456,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="latest",
         help="Checkpoint name, label, or 'latest' (default: latest).",
     )
+    cp_restore.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Skip updating the rolling pre-restore safety backup before restoring.",
+    )
     _add_locked_flag(cp_restore)
+
+    cp_delete = cp_sub.add_parser("delete", help="Delete a saved checkpoint by name or label.")
+    cp_delete.add_argument("cage", help="Cage alias or opaque ID.")
+    cp_delete.add_argument("target", help="Checkpoint name or label to remove.")
+    _add_locked_flag(cp_delete)
 
     open_saves_parser = subparsers.add_parser(
         "open-saves",
@@ -714,11 +780,21 @@ def _handle_checkpoint(args: argparse.Namespace, registry: CageRegistry) -> int:
         return 0
 
     if args.cp_command == "restore":
-        restored = restore_checkpoint(cage, args.target)
+        restored, backup = restore_checkpoint(cage, args.target, create_backup=not args.no_backup)
+        if backup is not None:
+            print(
+                f"Updated rolling safety backup '{backup.name}' "
+                f"({backup.file_count} files, {format_bytes(backup.total_bytes)})."
+            )
         print(
             f"Restored checkpoint '{restored.name}' ({restored.file_count} files) "
             f"into '{cage.config.alias}'."
         )
+        return 0
+
+    if args.cp_command == "delete":
+        deleted = delete_checkpoint(cage, args.target)
+        print(f"Deleted checkpoint '{deleted.name}' from '{cage.config.alias}'.")
         return 0
 
     return 2
