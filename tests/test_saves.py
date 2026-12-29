@@ -53,11 +53,6 @@ class _StubFuse:
     def change_passphrase(self, cipher_dir: Path, old_passphrase: str, new_passphrase: str) -> None:
         pass
 
-    def change_passphrase(
-        self, cipher_dir: Path, old_passphrase: str, new_passphrase: str
-    ) -> None:
-        pass
-
     def mount(
         self, cipher_dir: Path, mount_dir: Path, passphrase: str, *, idle_timeout: str
     ) -> None:
