@@ -87,5 +87,6 @@ Run `proton-cage --help` or `proton-cage <command> --help` for full option detai
 
 ## Documentation
 - [Threat Model](docs/threat-model.md)
+- [Security Roadmap & Landscape Notes](docs/security-roadmap.md)
 - [Architecture Decision Records](docs/adr/)
 - [Development Progress](docs/PROGRESS.md)
