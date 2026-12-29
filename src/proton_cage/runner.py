@@ -6,17 +6,21 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Protocol
 
+from proton_cage.config import GlobalConfig
 from proton_cage.proton import (
     ProtonBuild,
     discover_steam_environment,
     find_steam_root,
+    proton_supports_wayland,
     select_proton,
 )
+from proton_cage.registry import CageRecord, validate_cage_relative_path
 from proton_cage.sandbox import (
     BindMount,
     DisplayMode,
@@ -92,6 +96,70 @@ sys.exit(0 if all(r["passed"] for r in results) else 1)
 """
 
 
+# Loads Valve's proton script as a module inside the sandbox so we execute its full
+# `init_session(True)` (DXVK, VKD3D-Proton, DLL overrides, shader cache) while invoking
+# `wine` directly instead of `steam.exe` (`lsteamclient`, which aborts without Steam).
+# Falls back to `proton runinprefix` + explicit DXVK/VKD3D overrides if internals change.
+_PROTON_LAUNCHER_SCRIPT = r"""
+import importlib.machinery, importlib.util, os, subprocess, sys
+
+proton_script = "/cage/proton/proton"
+target = sys.argv[1]
+args = sys.argv[2:]
+
+os.makedirs("/cage/prefix/shadercache/mesa", exist_ok=True)
+
+sys.path.insert(0, "/cage/proton")
+sys.argv = [proton_script, "run", target, *args]
+loader = importlib.machinery.SourceFileLoader("valve_proton", proton_script)
+spec = importlib.util.spec_from_loader("valve_proton", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+if all(hasattr(mod, attr) for attr in ("Proton", "CompatData", "Session")):
+    g_proton = mod.Proton("/cage/proton")
+    mod.g_proton = g_proton
+    g_proton.cleanup_legacy_dist()
+    g_proton.do_steampipe_fixups()
+
+    g_compatdata = mod.CompatData(os.environ["STEAM_COMPAT_DATA_PATH"])
+    mod.g_compatdata = g_compatdata
+
+    g_session = mod.Session()
+    mod.g_session = g_session
+    g_session.init_wine()
+    if g_proton.missing_default_prefix():
+        g_proton.make_default_prefix()
+
+    g_session.init_session(True)
+    rc = g_session.run_proc([g_proton.wine_bin, target, *args])
+    g_session.run_proc([g_proton.wineserver_bin, "-w"])
+    sys.exit(rc)
+
+fallback_env = dict(os.environ)
+fallback_env.setdefault(
+    "WINEDLLOVERRIDES",
+    "d3d9=n;d3d10core=n;d3d11=n;dxgi=n;d3d12=n;d3d12core=n",
+)
+rc = subprocess.call(
+    ["/usr/bin/python3", proton_script, "runinprefix", target, *args],
+    env=fallback_env,
+)
+wineserver_env = dict(fallback_env, WINEPREFIX="/cage/prefix/pfx")
+for candidate in (
+    "/cage/proton/files/bin/wineserver",
+    "/cage/proton/dist/bin/wineserver",
+):
+    if os.path.isfile(candidate):
+        subprocess.call([candidate, "-w"], env=wineserver_env)
+        break
+sys.exit(rc)
+"""
+
+# If a native Wayland launch fails within this startup window, retry cleanly in fallback display.
+_WAYLAND_QUICK_FAIL_SECONDS = 5.0
+
+
 @dataclass(frozen=True)
 class ProbeCheck:
     name: str
@@ -144,8 +212,10 @@ def build_proton_sandbox_spec(
     target_args: Sequence[str] = (),
     app_dir: Path | None = None,
     app_read_only: bool = True,
+    chdir_override: str | None = None,
     allow_network: bool = False,
     display_mode: DisplayMode = DisplayMode.WAYLAND,
+    debug_log: bool = False,
 ) -> SandboxSpec:
     """Construct a `SandboxSpec` for direct Steam Proton execution with zero Steam footprint."""
     tmpfs_dirs: list[str] = []
@@ -166,32 +236,39 @@ def build_proton_sandbox_spec(
         BindMount(source=prefix_dir, dest="/cage/prefix", read_only=False),
     ]
 
-    chdir = "/cage/prefix"
+    chdir = chdir_override or "/cage/prefix"
     if app_dir is not None:
         mount = BindMount(source=app_dir, dest="/cage/app", read_only=app_read_only)
         if app_read_only:
             ro_binds.append(mount)
         else:
             rw_binds.append(mount)
-        chdir = "/cage/app"
+        if chdir_override is None:
+            chdir = "/cage/app"
 
-    # Point Steam compatibility env vars at the isolated cage prefix and read-only stub
-    # so Proton never touches ~/.local/share/Steam or registers non-Steam shortcuts.
+    # Point Steam compatibility and shader cache env vars inside the isolated cage so
+    # Proton never touches ~/.local/share/Steam or leaks shader caches into host ~/.cache.
     env: dict[str, str] = {
         "STEAM_COMPAT_DATA_PATH": "/cage/prefix",
         "STEAM_COMPAT_CLIENT_INSTALL_PATH": "/cage/steam-stub",
+        "STEAM_COMPAT_SHADER_PATH": "/cage/prefix/shadercache",
+        "DXVK_STATE_CACHE_PATH": "/cage/prefix/shadercache",
+        "VKD3D_SHADER_CACHE_PATH": "/cage/prefix/shadercache",
+        "MESA_SHADER_CACHE_DIR": "/cage/prefix/shadercache/mesa",
         "SteamAppId": "0",
         "SteamGameId": "0",
         "PROTON_NO_ESYNC": "0",
         "PROTON_NO_FSYNC": "0",
     }
+    if debug_log:
+        env["PROTON_LOG"] = "1"
+        env["PROTON_LOG_DIR"] = "/cage/prefix"
+        env["WINEDEBUG"] = "err+all"
 
-    # `waitforexitandrun` waits for wineserver to flush registry/save writes before returning,
-    # preventing busy-mount errors during teardown or encrypted vault auto-lock.
     command: tuple[str, ...] = (
         "/usr/bin/python3",
-        "/cage/proton/proton",
-        "waitforexitandrun",
+        "-c",
+        _PROTON_LAUNCHER_SCRIPT,
         target_in_sandbox,
         *target_args,
     )
@@ -388,3 +465,139 @@ def run_ephemeral_proton(
                 print("Smoke test warning: cmd.exe exited 0 but C:\\smoke.txt was not found.")
                 return 1
         return rc
+
+
+def run_cage(
+    cage: CageRecord,
+    *,
+    global_config: GlobalConfig | None = None,
+    network_override: bool | None = None,
+    proton_override: str | None = None,
+    display_override: DisplayMode | None = None,
+    debug_log: bool = False,
+    extra_args: Sequence[str] = (),
+    host_ctx: HostRuntimeContext | None = None,
+    executor: CommandExecutor | None = None,
+    steam_root: Path | None = None,
+) -> int:
+    """Launch a persistent cage's configured `main_exe` inside its isolated Proton sandbox."""
+    if not cage.config.main_exe:
+        raise ValueError(
+            f"Cage '{cage.config.alias}' has no main_exe configured. "
+            f"Set one with: proton-cage config {cage.config.alias} --main-exe app/<game>.exe"
+        )
+
+    rel_exe = validate_cage_relative_path(cage.config.main_exe)
+    host_exe = cage.root_dir / rel_exe
+    if not host_exe.is_file():
+        raise FileNotFoundError(
+            f"Configured executable not found inside cage '{cage.config.alias}': {rel_exe}"
+        )
+
+    gcfg = global_config or GlobalConfig()
+    steam_override = Path(gcfg.steam_root) if gcfg.steam_root else None
+    resolved_steam = steam_root or find_steam_root(override=steam_override)
+    if resolved_steam is None:
+        raise RuntimeError("Native Steam installation not found. Run 'proton-cage doctor'.")
+
+    steam_env = discover_steam_environment(resolved_steam)
+    preferred_proton = proton_override or cage.config.proton or gcfg.default_proton
+    proton_build = select_proton(steam_env.proton_builds, preferred=preferred_proton)
+
+    allow_network = cage.config.network if network_override is None else network_override
+    requested_display = cage.config.display if display_override is None else display_override
+    effective_display = _resolve_display_mode(requested_display, proton_build)
+
+    target_in_sandbox = f"/cage/{rel_exe}"
+    target_chdir = str(PurePosixPath(target_in_sandbox).parent)
+
+    ctx = host_ctx or HostRuntimeContext.from_host()
+    runner = executor or SubprocessExecutor()
+
+    rc, elapsed = _launch_cage_once(
+        cage=cage,
+        proton_build=proton_build,
+        target_in_sandbox=target_in_sandbox,
+        target_chdir=target_chdir,
+        target_args=tuple(extra_args),
+        allow_network=allow_network,
+        display_mode=effective_display,
+        debug_log=debug_log,
+        host_ctx=ctx,
+        runner=runner,
+    )
+
+    if (
+        effective_display == DisplayMode.WAYLAND
+        and rc != 0
+        and elapsed < _WAYLAND_QUICK_FAIL_SECONDS
+    ):
+        print(f"Native Wayland exited early (code {rc}); falling back to compat display...")
+        rc, _ = _launch_cage_once(
+            cage=cage,
+            proton_build=proton_build,
+            target_in_sandbox=target_in_sandbox,
+            target_chdir=target_chdir,
+            target_args=tuple(extra_args),
+            allow_network=allow_network,
+            display_mode=DisplayMode.COMPAT,
+            debug_log=debug_log,
+            host_ctx=ctx,
+            runner=runner,
+        )
+
+    if debug_log:
+        for log_candidate in (cage.prefix_dir / "steam-0.log", cage.home_dir / "steam-0.log"):
+            if log_candidate.is_file():
+                print(f"Proton debug log written to: {log_candidate}")
+                break
+    return rc
+
+
+def _resolve_display_mode(requested: DisplayMode, proton_build: ProtonBuild) -> DisplayMode:
+    """Fall back cleanly when the chosen Proton build lacks native Wayland support."""
+    if requested == DisplayMode.WAYLAND and not proton_supports_wayland(proton_build):
+        print(
+            f"Note: {proton_build.display_name} does not advertise native Wayland support; "
+            "using compat display."
+        )
+        return DisplayMode.COMPAT
+    return requested
+
+
+def _launch_cage_once(
+    *,
+    cage: CageRecord,
+    proton_build: ProtonBuild,
+    target_in_sandbox: str,
+    target_chdir: str,
+    target_args: Sequence[str],
+    allow_network: bool,
+    display_mode: DisplayMode,
+    debug_log: bool,
+    host_ctx: HostRuntimeContext,
+    runner: CommandExecutor,
+) -> tuple[int, float]:
+    print(
+        f"Launching '{cage.config.alias}' ({cage.config.id}) via {proton_build.display_name} "
+        f"(network={'on' if allow_network else 'off'}, display={display_mode.value})"
+    )
+    spec = build_proton_sandbox_spec(
+        proton_build=proton_build,
+        cage_home=cage.home_dir,
+        prefix_dir=cage.prefix_dir,
+        steam_stub_dir=cage.steam_stub_dir,
+        target_in_sandbox=target_in_sandbox,
+        target_args=tuple(target_args),
+        app_dir=cage.app_dir,
+        app_read_only=False,
+        chdir_override=target_chdir,
+        allow_network=allow_network,
+        display_mode=display_mode,
+        debug_log=debug_log,
+    )
+    argv = build_bwrap_argv(spec, host_ctx)
+    started = time.monotonic()
+    rc = runner.run_interactive(argv)
+    elapsed = time.monotonic() - started
+    return rc, elapsed

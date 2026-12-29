@@ -10,9 +10,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from proton_cage.proton import ProtonBuild
+from proton_cage.registry import CageRegistry
 from proton_cage.runner import (
     build_proton_sandbox_spec,
     format_probe_result,
+    run_cage,
     run_ephemeral_proton,
     run_sandbox_probe,
 )
@@ -58,10 +60,11 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(spec.env["STEAM_COMPAT_DATA_PATH"], "/cage/prefix")
         self.assertEqual(spec.env["STEAM_COMPAT_CLIENT_INSTALL_PATH"], "/cage/steam-stub")
         self.assertEqual(spec.env["SteamAppId"], "0")
-        self.assertEqual(
-            spec.command,
-            ("/usr/bin/python3", "/cage/proton/proton", "waitforexitandrun", "/cage/app/game.exe"),
-        )
+        self.assertEqual(spec.command[0:2], ("/usr/bin/python3", "-c"))
+        self.assertIn("init_session(True)", spec.command[2])
+        self.assertIn("wineserver", spec.command[2])
+        self.assertEqual(spec.command[3], "/cage/app/game.exe")
+        self.assertEqual(spec.env["DXVK_STATE_CACHE_PATH"], "/cage/prefix/shadercache")
         self.assertEqual(spec.chdir, "/cage/app")
 
     def test_run_sandbox_probe_parses_json_results(self) -> None:
@@ -115,13 +118,83 @@ class RunnerTests(unittest.TestCase):
         argv = fake.recorded_argvs[0]
         self.assertEqual(argv[0], "bwrap")
         self.assertIn("--unshare-all", argv)
-        self.assertIn("waitforexitandrun", argv)
+        self.assertTrue(any("runinprefix" in arg for arg in argv))
         self.assertIn("cmd.exe", argv)
         self.assertTrue(any("PROTON_CAGE_SMOKE_OK" in arg for arg in argv))
         # Proton root uses ephemeral tmpfs + read-only child binds so dist.lock works in RAM.
         self.assertIn("/cage/proton", argv)
         self.assertIn("/cage/proton/proton", argv)
         self.assertLess(argv.index("/cage/proton"), argv.index("/cage/proton/proton"))
+
+    def test_run_cage_uses_saved_defaults_and_respects_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steam_root = root / "steam"
+            proton_dir = steam_root / "steamapps" / "common" / "Proton - Experimental"
+            proton_dir.mkdir(parents=True)
+            (proton_dir / "proton").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+            reg = CageRegistry(root / "cages", root / "archived-saves")
+            cage = reg.create_cage("Portable", network=False, main_exe="app/bin/app.exe")
+            (cage.app_dir / "bin").mkdir(parents=True)
+            (cage.app_dir / "bin" / "app.exe").write_bytes(b"MZ")
+
+            fake = FakeExecutor(returncode=0)
+            rc = run_cage(
+                cage,
+                network_override=True,
+                extra_args=("--windowed",),
+                host_ctx=HostRuntimeContext(uid=1000),
+                executor=fake,
+                steam_root=steam_root,
+            )
+
+        self.assertEqual(rc, 0)
+        argv = fake.recorded_argvs[0]
+        self.assertIn("--share-net", argv)
+        self.assertIn("/cage/app/bin/app.exe", argv)
+        self.assertIn("--windowed", argv)
+        # Working directory is set to the executable's parent dir inside the sandbox.
+        chdir_idx = argv.index("--chdir")
+        self.assertEqual(argv[chdir_idx + 1], "/cage/app/bin")
+        # Proton script without PROTON_ENABLE_WAYLAND automatically falls back to compat.
+        self.assertNotIn("PROTON_ENABLE_WAYLAND", argv)
+
+    def test_run_cage_keeps_wayland_when_proton_supports_it_and_retries_on_quick_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steam_root = root / "steam"
+            proton_dir = steam_root / "steamapps" / "common" / "GE-Proton9-20"
+            proton_dir.mkdir(parents=True)
+            (proton_dir / "proton").write_text(
+                "#!/usr/bin/env python3\n# supports PROTON_ENABLE_WAYLAND\n",
+                encoding="utf-8",
+            )
+
+            reg = CageRegistry(root / "cages", root / "archived-saves")
+            cage = reg.create_cage("WaylandApp", network=False, main_exe="app/game.exe")
+            (cage.app_dir / "game.exe").write_bytes(b"MZ")
+
+            class FailThenPassExecutor(FakeExecutor):
+                def run_interactive(self, argv: Sequence[str]) -> int:
+                    self.recorded_argvs.append(list(argv))
+                    return 1 if len(self.recorded_argvs) == 1 else 0
+
+            fake = FailThenPassExecutor()
+            ctx = HostRuntimeContext(
+                uid=1000,
+                wayland_display="wayland-0",
+                x11_display=":0",
+                xdg_runtime_dir=Path("/run/user/1000"),
+                existing_paths=frozenset({"/run/user/1000/wayland-0", "/tmp/.X11-unix"}),
+            )
+            rc = run_cage(cage, host_ctx=ctx, executor=fake, steam_root=steam_root)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake.recorded_argvs), 2)
+        self.assertIn("PROTON_ENABLE_WAYLAND", fake.recorded_argvs[0])
+        self.assertNotIn("PROTON_ENABLE_WAYLAND", fake.recorded_argvs[1])
+        self.assertIn("/tmp/.X11-unix", fake.recorded_argvs[1])
 
 
 if __name__ == "__main__":

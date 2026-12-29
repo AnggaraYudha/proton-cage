@@ -28,6 +28,10 @@ def _sample_host_ctx() -> HostRuntimeContext:
                 "/etc/vulkan",
                 "/etc/glvnd",
                 "/dev/dri",
+                "/sys/dev/char",
+                "/sys/class/drm",
+                "/sys/bus/pci",
+                "/sys/devices/system/cpu",
                 "/run/user/1000/wayland-0",
                 "/run/user/1000/pipewire-0",
                 "/run/user/1000/pulse/native",
@@ -35,6 +39,7 @@ def _sample_host_ctx() -> HostRuntimeContext:
                 "/run/user/1000/xauth",
             }
         ),
+        sysfs_pci_dirs=("/sys/devices/pci0000:00",),
         resolv_conf_target=Path("/run/systemd/resolve/stub-resolv.conf"),
     )
 
@@ -65,6 +70,15 @@ class SandboxBuilderTests(unittest.TestCase):
         self.assertIn("PROTON_ENABLE_WAYLAND", argv)
         self.assertNotIn("/tmp/.X11-unix", argv)
         self.assertNotIn("DISPLAY", argv)
+
+        # GPU-enabled sandboxes include minimal read-only GPU/PCI/CPU sysfs for Vulkan/DXVK.
+        for sys_path in (
+            "/sys/dev/char",
+            "/sys/class/drm",
+            "/sys/bus/pci",
+            "/sys/devices/pci0000:00",
+        ):
+            self.assertIn(sys_path, argv)
 
         # Webcam / USB / D-Bus are never bound.
         self.assertFalse(any("/dev/video" in arg for arg in argv))

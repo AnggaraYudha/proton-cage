@@ -45,6 +45,12 @@ Available now (more commands are added each milestone):
 | `proton-cage doctor` | Verify `bwrap`, display session, Steam Proton, and optional tools |
 | `proton-cage probe [--net]` | Run live in-sandbox isolation checks (`/home`, `.ssh`, env, webcam, `/usr` RO, network) |
 | `proton-cage test-run [exe \| --cmd-smoke]` | Run a Windows `.exe` (or built-in `cmd.exe` smoke test) in a temporary sandboxed Proton prefix |
+| `proton-cage create <alias> [--from-dir DIR]` | Create a persistent isolated cage (opaque on-disk ID, interactive network default prompt) |
+| `proton-cage list` | List configured cages with alias, opaque ID, network, display, Proton, and main `.exe` |
+| `proton-cage rename <cage> <new-alias>` | Rename a cage's display alias without modifying its opaque directory |
+| `proton-cage config <cage> [--net on\|off]` | View or update saved per-cage defaults (`--net`, `--proton`, `--display`, `--main-exe`) |
+| `proton-cage run <cage> [--net \| --offline]` | Launch a persistent cage inside its sandboxed Steam Proton environment |
+| `proton-cage remove <cage> [--keep-saves \| --wipe]` | Show disk usage & detected saves, then archive saves or completely wipe the cage |
 
 ## Uninstallation
 

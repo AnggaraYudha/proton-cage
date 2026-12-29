@@ -42,6 +42,14 @@ _GPU_DEV_PATHS = (
     "/dev/nvidia-uvm-tools",
 )
 
+# Minimal read-only sysfs topology required by libdrm/Mesa/Vulkan/DXVK and game thread schedulers.
+_GPU_SYSFS_STATIC_PATHS = (
+    "/sys/dev/char",
+    "/sys/class/drm",
+    "/sys/bus/pci",
+    "/sys/devices/system/cpu",
+)
+
 
 class SandboxError(ValueError):
     """Raised when a SandboxSpec violates a mandatory security invariant."""
@@ -70,6 +78,7 @@ class HostRuntimeContext:
     xauthority: Path | None = None
     xdg_runtime_dir: Path | None = None
     existing_paths: frozenset[str] = field(default_factory=frozenset)
+    sysfs_pci_dirs: tuple[str, ...] = ()
     resolv_conf_target: Path | None = None
 
     @classmethod
@@ -83,9 +92,17 @@ class HostRuntimeContext:
         xdg_raw = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
         xdg_dir = Path(xdg_raw)
 
+        sysfs_pci: list[str] = []
+        sys_devices = Path("/sys/devices")
+        if sys_devices.is_dir():
+            for entry in sorted(sys_devices.iterdir()):
+                if entry.name.startswith("pci") and entry.is_dir():
+                    sysfs_pci.append(str(entry))
+
         probe_paths: list[str] = [
             *_SYSTEM_ETC_RO_PATHS,
             *_GPU_DEV_PATHS,
+            *_GPU_SYSFS_STATIC_PATHS,
             "/tmp/.X11-unix",
         ]
         probe_paths.append(str(xdg_dir / "pipewire-0"))
@@ -114,6 +131,7 @@ class HostRuntimeContext:
             xauthority=xauthority,
             xdg_runtime_dir=xdg_dir,
             existing_paths=existing,
+            sysfs_pci_dirs=tuple(sysfs_pci),
             resolv_conf_target=resolv_target,
         )
 
@@ -202,6 +220,13 @@ def build_bwrap_argv(
         for dev_path in _GPU_DEV_PATHS:
             if dev_path in host.existing_paths:
                 argv.extend(["--dev-bind", dev_path, dev_path])
+        # Expose only GPU/PCI/CPU sysfs topology (read-only) so Mesa/Vulkan/DXVK can
+        # enumerate physical GPUs without exposing host network MACs or DMI serials.
+        for sys_path in _GPU_SYSFS_STATIC_PATHS:
+            if sys_path in host.existing_paths:
+                argv.extend(["--ro-bind", sys_path, sys_path])
+        for pci_path in host.sysfs_pci_dirs:
+            argv.extend(["--ro-bind", pci_path, pci_path])
 
     env_vars: dict[str, str] = {
         "HOME": "/home/cage",
@@ -218,14 +243,14 @@ def build_bwrap_argv(
     if spec.enable_audio and host.xdg_runtime_dir is not None:
         pipewire_src = str(host.xdg_runtime_dir / "pipewire-0")
         if pipewire_src in host.existing_paths:
-            argv.extend(["--ro-bind", pipewire_src, f"{runtime_dir}/pipewire-0"])
+            argv.extend(["--bind", pipewire_src, f"{runtime_dir}/pipewire-0"])
         pulse_src = str(host.xdg_runtime_dir / "pulse" / "native")
         if pulse_src in host.existing_paths:
             argv.extend(
                 [
                     "--dir",
                     f"{runtime_dir}/pulse",
-                    "--ro-bind",
+                    "--bind",
                     pulse_src,
                     f"{runtime_dir}/pulse/native",
                 ]
@@ -265,14 +290,14 @@ def _append_display_args(
     if host.xdg_runtime_dir is not None and host.wayland_display:
         wl_src = str(host.xdg_runtime_dir / host.wayland_display)
         if wl_src in host.existing_paths:
-            argv.extend(["--ro-bind", wl_src, f"{runtime_dir}/{host.wayland_display}"])
+            argv.extend(["--bind", wl_src, f"{runtime_dir}/{host.wayland_display}"])
             env_vars["WAYLAND_DISPLAY"] = host.wayland_display
             if mode == DisplayMode.WAYLAND:
                 env_vars["PROTON_ENABLE_WAYLAND"] = "1"
 
     if mode == DisplayMode.COMPAT:
         if "/tmp/.X11-unix" in host.existing_paths:
-            argv.extend(["--ro-bind", "/tmp/.X11-unix", "/tmp/.X11-unix"])
+            argv.extend(["--bind", "/tmp/.X11-unix", "/tmp/.X11-unix"])
         if host.x11_display:
             env_vars["DISPLAY"] = host.x11_display
         if host.xauthority is not None and str(host.xauthority) in host.existing_paths:

@@ -32,6 +32,15 @@ class ProtonBuild:
         return f"{self.name} (custom)" if self.is_custom else self.name
 
 
+def proton_supports_wayland(build: ProtonBuild) -> bool:
+    """Return True if the Proton build's launcher script handles PROTON_ENABLE_WAYLAND."""
+    try:
+        content = build.proton_script.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "PROTON_ENABLE_WAYLAND" in content
+
+
 @dataclass(frozen=True)
 class SteamEnvironment:
     steam_root: Path
