@@ -27,11 +27,14 @@ case "${choice}" in
     2)
         if mountpoint -q "${RUNTIME_DIR}/vault" 2>/dev/null; then
             echo "Unmounting active vault at ${RUNTIME_DIR}/vault..."
-            fusermount3 -u "${RUNTIME_DIR}/vault"
+            fusermount3 -u "${RUNTIME_DIR}/vault" || fusermount3 -uz "${RUNTIME_DIR}/vault"
+        fi
+        if command -v secret-tool >/dev/null 2>&1; then
+            secret-tool clear service proton-cage account vault-master-key 2>/dev/null || true
         fi
         rm -f "${BIN_PATH}"
         rm -rf "${DATA_DIR}" "${RUNTIME_DIR}"
-        echo "Completely removed proton-cage and all managed directories."
+        echo "Completely removed proton-cage, managed directories, and keyring secret."
         ;;
     *)
         echo "Cancelled. Nothing was removed."

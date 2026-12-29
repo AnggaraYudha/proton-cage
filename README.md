@@ -53,6 +53,8 @@ Available now (more commands are added each milestone):
 | `proton-cage import <archive_or_dir> [--name ALIAS]` | Preview archive contents (blocking Zip-Slip/symlinks) and extract inside `bwrap` |
 | `proton-cage install <cage> <setup.exe> [--mount-ro DIR]` | Run an installer inside a cage (optional RO mount) and auto-detect newly installed `.exe`s |
 | `proton-cage exec <cage> <any.exe> [--mount-ro DIR]` | Run arbitrary `.exe`s (redistributables, patchers, tools) inside an existing cage |
+| `proton-cage vault {init \| status \| list \| lock}` | Initialize, inspect, list, or lock the optional `gocryptfs` encrypted vault |
+| `proton-cage <cmd> --locked` (`-L`) | Run any cage command (`create`, `list`, `import`, `install`, `exec`, `run`, `rename`, `config`, `remove`) inside the encrypted vault with auto-lock on exit |
 | `proton-cage remove <cage> [--keep-saves \| --wipe]` | Show disk usage & detected saves, then archive saves or completely wipe the cage |
 
 ## Uninstallation

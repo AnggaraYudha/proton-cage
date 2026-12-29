@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Protocol
 
 from proton_cage.proton import discover_steam_environment, find_steam_root
+from proton_cage.vault import GoCryptFSAdapter, default_runtime_dir
 
 
 class CheckStatus(StrEnum):
@@ -52,6 +53,7 @@ class HostProbe(Protocol):
     def find_steam_root(self) -> Path | None: ...
     def list_proton_builds(self, steam_root: Path) -> list[str]: ...
     def has_sniper_runtime(self, steam_root: Path) -> bool: ...
+    def vault_is_mounted(self) -> bool: ...
 
 
 class SystemHostProbe:
@@ -105,6 +107,9 @@ class SystemHostProbe:
     def has_sniper_runtime(self, steam_root: Path) -> bool:
         env = discover_steam_environment(steam_root)
         return env.sniper_runtime is not None
+
+    def vault_is_mounted(self) -> bool:
+        return GoCryptFSAdapter().is_mounted(default_runtime_dir() / "vault")
 
 
 def run_doctor(probe: HostProbe) -> DoctorReport:
@@ -268,6 +273,13 @@ def _check_vault_tools(probe: HostProbe) -> CheckResult:
         missing_pkgs.append("libsecret-tools")
 
     if not missing_pkgs:
+        if probe.vault_is_mounted():
+            return CheckResult(
+                "vault",
+                CheckStatus.WARN,
+                "gocryptfs ready, but vault is currently mounted/unlocked",
+                hint="Run 'proton-cage vault lock' if no locked session is active.",
+            )
         return CheckResult("vault", CheckStatus.OK, "gocryptfs, fusermount3, and secret-tool ready")
     return CheckResult(
         "vault",

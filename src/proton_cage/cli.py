@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from proton_cage import __version__
@@ -41,6 +42,7 @@ from proton_cage.runner import (
     run_sandbox_probe,
 )
 from proton_cage.sandbox import DisplayMode, SandboxError
+from proton_cage.vault import VaultError, VaultManager
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -149,8 +151,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Default display isolation mode for this cage.",
     )
+    _add_locked_flag(create_parser)
 
-    subparsers.add_parser("list", help="List all configured cages.")
+    list_parser = subparsers.add_parser("list", help="List configured cages.")
+    _add_locked_flag(list_parser)
 
     rename_parser = subparsers.add_parser(
         "rename",
@@ -158,6 +162,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rename_parser.add_argument("cage", help="Current cage alias or opaque ID.")
     rename_parser.add_argument("new_alias", help="New display alias.")
+    _add_locked_flag(rename_parser)
 
     config_parser = subparsers.add_parser(
         "config",
@@ -188,6 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Set the cage's default executable (relative path starting with app/ or prefix/).",
     )
+    _add_locked_flag(config_parser)
 
     run_parser = subparsers.add_parser(
         "run",
@@ -209,6 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Write a Proton debug log (steam-0.log) inside the cage's prefix/ directory.",
     )
+    _add_locked_flag(run_parser)
     run_parser.add_argument(
         "exe_args",
         nargs="*",
@@ -237,6 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip interactive confirmation prompt.",
     )
+    _add_locked_flag(remove_parser)
 
     import_parser = subparsers.add_parser(
         "import",
@@ -264,6 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Proceed with extraction without prompting after preview.",
     )
+    _add_locked_flag(import_parser)
 
     install_parser = subparsers.add_parser(
         "install",
@@ -290,6 +299,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     install_parser.add_argument("--debug", action="store_true", help="Write Proton debug log.")
+    _add_locked_flag(install_parser)
     install_parser.add_argument("exe_args", nargs="*", help="Args passed to installer (after --).")
 
     exec_parser = subparsers.add_parser(
@@ -317,7 +327,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     exec_parser.add_argument("--debug", action="store_true", help="Write Proton debug log.")
+    _add_locked_flag(exec_parser)
     exec_parser.add_argument("exe_args", nargs="*", help="Args passed to executable (after --).")
+
+    vault_parser = subparsers.add_parser(
+        "vault",
+        help="Manage the optional encrypted gocryptfs vault (init, status, list, lock).",
+    )
+    vault_sub = vault_parser.add_subparsers(dest="vault_command", required=True)
+    vault_sub.add_parser(
+        "init",
+        help="Initialize encrypted vault.enc/ and store master key in Ubuntu Login Keyring.",
+    )
+    vault_sub.add_parser("status", help="Show vault initialization and mount state.")
+    vault_sub.add_parser("list", help="Authenticate, list hidden vault cages, and auto-lock.")
+    vault_sub.add_parser("lock", help="Explicitly unmount/lock the vault if currently mounted.")
     return parser
 
 
@@ -329,13 +353,17 @@ def main(
     input_fn: Callable[[str], str] = input,
     interactive: bool | None = None,
     executor: CommandExecutor | None = None,
+    vault_manager: VaultManager | None = None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
     root = data_root or default_data_root()
     global_cfg = load_global_config(root)
-    registry = CageRegistry(cages_dir=root / "cages", archived_saves_dir=root / "archived-saves")
+    normal_registry = CageRegistry(
+        cages_dir=root / "cages", archived_saves_dir=root / "archived-saves"
+    )
+    vault = vault_manager or VaultManager(root)
     is_tty = sys.stdin.isatty() if interactive is None else interactive
 
     if args.command == "doctor":
@@ -364,56 +392,63 @@ def main(
             return 1
 
     try:
-        if args.command == "create":
-            return _handle_create(args, registry, global_cfg.default_display, input_fn, is_tty)
-        if args.command == "list":
-            return _handle_list(registry)
-        if args.command == "rename":
-            updated = registry.rename_cage(args.cage, args.new_alias)
-            print(f"Renamed {updated.config.id} -> '{updated.config.alias}'")
-            return 0
-        if args.command == "config":
-            return _handle_config(args, registry)
-        if args.command == "run":
-            cage = registry.get_cage(args.cage)
-            extra_args = _strip_remainder_separator(args.exe_args)
-            return run_cage(
-                cage,
-                global_config=global_cfg,
-                network_override=args.network,
-                proton_override=args.proton,
-                display_override=DisplayMode(args.display) if args.display else None,
-                debug_log=args.debug,
-                extra_args=extra_args,
-            )
-        if args.command == "remove":
-            return _handle_remove(
-                args, registry, global_cfg.default_uninstall_policy, input_fn, is_tty
-            )
-        if args.command == "import":
-            return _handle_import(
-                args, registry, global_cfg.default_display, input_fn, is_tty, executor
-            )
-        if args.command == "install":
-            return _handle_install(args, registry, global_cfg, input_fn, is_tty, executor)
-        if args.command == "exec":
-            cage = registry.get_cage(args.cage)
-            extra_args = _strip_remainder_separator(args.exe_args)
-            return exec_in_cage(
-                cage,
-                args.exe,
-                mount_ro_dir=args.mount_ro,
-                global_config=global_cfg,
-                network_override=args.network,
-                proton_override=args.proton,
-                display_override=DisplayMode(args.display) if args.display else None,
-                debug_log=args.debug,
-                extra_args=extra_args,
-                executor=executor,
-            )
+        if args.command == "vault":
+            return _handle_vault(args, vault)
+
+        locked = bool(getattr(args, "locked", False))
+        with _open_registry(locked, normal_registry, vault) as registry:
+            if args.command == "create":
+                return _handle_create(args, registry, global_cfg.default_display, input_fn, is_tty)
+            if args.command == "list":
+                return _handle_list(registry, locked=locked)
+            if args.command == "rename":
+                updated = registry.rename_cage(args.cage, args.new_alias)
+                print(f"Renamed {updated.config.id} -> '{updated.config.alias}'")
+                return 0
+            if args.command == "config":
+                return _handle_config(args, registry)
+            if args.command == "run":
+                cage = registry.get_cage(args.cage)
+                extra_args = _strip_remainder_separator(args.exe_args)
+                return run_cage(
+                    cage,
+                    global_config=global_cfg,
+                    network_override=args.network,
+                    proton_override=args.proton,
+                    display_override=DisplayMode(args.display) if args.display else None,
+                    debug_log=args.debug,
+                    extra_args=extra_args,
+                    executor=executor,
+                )
+            if args.command == "remove":
+                return _handle_remove(
+                    args, registry, global_cfg.default_uninstall_policy, input_fn, is_tty
+                )
+            if args.command == "import":
+                return _handle_import(
+                    args, registry, global_cfg.default_display, input_fn, is_tty, executor
+                )
+            if args.command == "install":
+                return _handle_install(args, registry, global_cfg, input_fn, is_tty, executor)
+            if args.command == "exec":
+                cage = registry.get_cage(args.cage)
+                extra_args = _strip_remainder_separator(args.exe_args)
+                return exec_in_cage(
+                    cage,
+                    args.exe,
+                    mount_ro_dir=args.mount_ro,
+                    global_config=global_cfg,
+                    network_override=args.network,
+                    proton_override=args.proton,
+                    display_override=DisplayMode(args.display) if args.display else None,
+                    debug_log=args.debug,
+                    extra_args=extra_args,
+                    executor=executor,
+                )
     except (
         RegistryError,
         ImportErrorBase,
+        VaultError,
         ValueError,
         FileNotFoundError,
         RuntimeError,
@@ -466,10 +501,13 @@ def _handle_create(
     return 0
 
 
-def _handle_list(registry: CageRegistry) -> int:
+def _handle_list(registry: CageRegistry, *, locked: bool = False) -> int:
     cages = registry.list_cages()
     if not cages:
-        print("No cages configured yet. Create one with: proton-cage create <name>")
+        if locked:
+            print("No cages in encrypted vault. Add one with: proton-cage create <name> --locked")
+        else:
+            print("No cages configured yet. Create one with: proton-cage create <name>")
         return 0
 
     print(f"{'ALIAS':<22s} {'ID':<12s} {'NET':<5s} {'DISPLAY':<9s} {'PROTON':<22s} MAIN EXE")
@@ -482,6 +520,57 @@ def _handle_list(registry: CageRegistry) -> int:
             f"{cfg.alias:<22s} {cfg.id:<12s} {net:<5s} {cfg.display.value:<9s} {proton:<22s} {exe}"
         )
     return 0
+
+
+def _add_locked_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--locked",
+        "-L",
+        action="store_true",
+        help="Operate inside the encrypted hidden vault (authenticates and auto-locks on exit).",
+    )
+
+
+@contextmanager
+def _open_registry(
+    locked: bool,
+    normal_registry: CageRegistry,
+    vault: VaultManager,
+) -> Iterator[CageRegistry]:
+    if not locked:
+        yield normal_registry
+        return
+    with vault.unlocked() as vault_registry:
+        yield vault_registry
+
+
+def _handle_vault(args: argparse.Namespace, vault: VaultManager) -> int:
+    if args.vault_command == "init":
+        st = vault.init_vault()
+        print("Initialized encrypted vault.")
+        print(f"  Cipher dir: {st.cipher_dir}")
+        print(f"  Mount dir:  {st.mount_dir} (ephemeral tmpfs, auto-locked on exit)")
+        print("  Master key: stored in Ubuntu Login Keyring (tracks Ubuntu password changes)")
+        return 0
+
+    if args.vault_command == "status":
+        st = vault.status()
+        state = "UNLOCKED (mounted)" if st.mounted else ("LOCKED" if st.initialized else "NOT INIT")
+        print(f"Vault status: {state}")
+        print(f"  Cipher dir: {st.cipher_dir}")
+        print(f"  Mount dir:  {st.mount_dir}")
+        return 0
+
+    if args.vault_command == "lock":
+        was_mounted = vault.lock()
+        print("Vault locked and unmounted." if was_mounted else "Vault is already locked.")
+        return 0
+
+    if args.vault_command == "list":
+        with vault.unlocked() as vault_registry:
+            return _handle_list(vault_registry, locked=True)
+
+    return 2
 
 
 def _handle_config(args: argparse.Namespace, registry: CageRegistry) -> int:

@@ -61,6 +61,9 @@ class FakeHostProbe:
     def has_sniper_runtime(self, steam_root: Path) -> bool:
         return self.sniper_present
 
+    def vault_is_mounted(self) -> bool:
+        return False
+
 
 class DoctorTests(unittest.TestCase):
     def test_healthy_host_passes_all_checks(self) -> None:
