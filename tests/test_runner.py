@@ -13,6 +13,7 @@ from proton_cage.proton import ProtonBuild
 from proton_cage.registry import CageRegistry
 from proton_cage.runner import (
     build_proton_sandbox_spec,
+    exec_in_cage,
     format_probe_result,
     run_cage,
     run_ephemeral_proton,
@@ -195,6 +196,39 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("PROTON_ENABLE_WAYLAND", fake.recorded_argvs[0])
         self.assertNotIn("PROTON_ENABLE_WAYLAND", fake.recorded_argvs[1])
         self.assertIn("/tmp/.X11-unix", fake.recorded_argvs[1])
+
+    def test_exec_in_cage_mounts_external_installer_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steam_root = root / "steam"
+            proton_dir = steam_root / "steamapps" / "common" / "Proton - Experimental"
+            proton_dir.mkdir(parents=True)
+            (proton_dir / "proton").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+            installer_dir = root / "downloaded_installer"
+            (installer_dir / "_Redist").mkdir(parents=True)
+            setup_exe = installer_dir / "_Redist" / "vcredist_x64.exe"
+            setup_exe.write_bytes(b"MZ")
+
+            reg = CageRegistry(root / "cages", root / "archived-saves")
+            cage = reg.create_cage("InstallerCage")
+
+            fake = FakeExecutor(returncode=0)
+            rc = exec_in_cage(
+                cage,
+                str(setup_exe),
+                mount_ro_dir=installer_dir,
+                host_ctx=HostRuntimeContext(uid=1000),
+                executor=fake,
+                steam_root=steam_root,
+            )
+
+        self.assertEqual(rc, 0)
+        argv = fake.recorded_argvs[0]
+        ro_idx = argv.index("/cage/installer")
+        self.assertEqual(argv[ro_idx - 2], "--ro-bind")
+        self.assertEqual(argv[ro_idx - 1], str(installer_dir.resolve()))
+        self.assertIn("/cage/installer/_Redist/vcredist_x64.exe", argv)
 
 
 if __name__ == "__main__":

@@ -3,17 +3,28 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from proton_cage import __version__
 from proton_cage.config import (
+    GlobalConfig,
     UninstallPolicy,
     default_data_root,
     load_global_config,
 )
 from proton_cage.doctor import HostProbe, SystemHostProbe, format_report, run_doctor
+from proton_cage.importer import (
+    ImportErrorBase,
+    diff_new_exes,
+    extract_archive_sandboxed,
+    format_archive_report,
+    inspect_archive,
+    looks_like_installer_exe,
+    snapshot_prefix_exes,
+)
 from proton_cage.registry import (
     CageRecord,
     CageRegistry,
@@ -22,6 +33,8 @@ from proton_cage.registry import (
     format_bytes,
 )
 from proton_cage.runner import (
+    CommandExecutor,
+    exec_in_cage,
     format_probe_result,
     run_cage,
     run_ephemeral_proton,
@@ -224,6 +237,87 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip interactive confirmation prompt.",
     )
+
+    import_parser = subparsers.add_parser(
+        "import",
+        help="Inspect and extract an archive (.zip/.7z/.rar) or directory inside a sandboxed cage.",
+    )
+    import_parser.add_argument("source", type=Path, help="Path to a .zip/.7z/.rar archive or dir.")
+    import_parser.add_argument(
+        "--name",
+        default=None,
+        help="Alias for the new cage (defaults to archive/folder name).",
+    )
+    import_net = import_parser.add_mutually_exclusive_group()
+    import_net.add_argument("--net", dest="network", action="store_true", default=None)
+    import_net.add_argument("--offline", dest="network", action="store_false", default=None)
+    import_parser.add_argument("--proton", default=None, help="Pin a Steam Proton build.")
+    import_parser.add_argument(
+        "--display",
+        choices=[DisplayMode.WAYLAND.value, DisplayMode.COMPAT.value, DisplayMode.NONE.value],
+        default=None,
+        help="Default display isolation mode for this cage.",
+    )
+    import_parser.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="Proceed with extraction without prompting after preview.",
+    )
+
+    install_parser = subparsers.add_parser(
+        "install",
+        help="Run a Windows installer inside a cage and auto-detect newly installed .exe files.",
+    )
+    install_parser.add_argument("cage", help="Target cage alias or opaque ID.")
+    install_parser.add_argument(
+        "installer_exe",
+        help="Cage-relative path (app/setup.exe) or host path to setup.exe.",
+    )
+    install_parser.add_argument(
+        "--mount-ro",
+        type=Path,
+        default=None,
+        help="Mount a host installer directory read-only at /cage/installer (avoids copying).",
+    )
+    install_net = install_parser.add_mutually_exclusive_group()
+    install_net.add_argument("--net", dest="network", action="store_true", default=None)
+    install_net.add_argument("--offline", dest="network", action="store_false", default=None)
+    install_parser.add_argument("--proton", default=None, help="One-off Proton build override.")
+    install_parser.add_argument(
+        "--display",
+        choices=[DisplayMode.WAYLAND.value, DisplayMode.COMPAT.value, DisplayMode.NONE.value],
+        default=None,
+    )
+    install_parser.add_argument("--debug", action="store_true", help="Write Proton debug log.")
+    install_parser.add_argument("exe_args", nargs="*", help="Args passed to installer (after --).")
+
+    exec_parser = subparsers.add_parser(
+        "exec",
+        help="Run any .exe (redistributable, patcher, config tool, uninstaller) inside a cage.",
+    )
+    exec_parser.add_argument("cage", help="Target cage alias or opaque ID.")
+    exec_parser.add_argument(
+        "exe",
+        help="Cage-relative path (app/... or prefix/...) or host path to an .exe.",
+    )
+    exec_parser.add_argument(
+        "--mount-ro",
+        type=Path,
+        default=None,
+        help="Optional host directory mounted read-only at /cage/installer.",
+    )
+    exec_net = exec_parser.add_mutually_exclusive_group()
+    exec_net.add_argument("--net", dest="network", action="store_true", default=None)
+    exec_net.add_argument("--offline", dest="network", action="store_false", default=None)
+    exec_parser.add_argument("--proton", default=None, help="One-off Proton build override.")
+    exec_parser.add_argument(
+        "--display",
+        choices=[DisplayMode.WAYLAND.value, DisplayMode.COMPAT.value, DisplayMode.NONE.value],
+        default=None,
+    )
+    exec_parser.add_argument("--debug", action="store_true", help="Write Proton debug log.")
+    exec_parser.add_argument("exe_args", nargs="*", help="Args passed to executable (after --).")
     return parser
 
 
@@ -234,6 +328,7 @@ def main(
     data_root: Path | None = None,
     input_fn: Callable[[str], str] = input,
     interactive: bool | None = None,
+    executor: CommandExecutor | None = None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -295,7 +390,35 @@ def main(
             return _handle_remove(
                 args, registry, global_cfg.default_uninstall_policy, input_fn, is_tty
             )
-    except (RegistryError, ValueError, FileNotFoundError, RuntimeError, SandboxError) as exc:
+        if args.command == "import":
+            return _handle_import(
+                args, registry, global_cfg.default_display, input_fn, is_tty, executor
+            )
+        if args.command == "install":
+            return _handle_install(args, registry, global_cfg, input_fn, is_tty, executor)
+        if args.command == "exec":
+            cage = registry.get_cage(args.cage)
+            extra_args = _strip_remainder_separator(args.exe_args)
+            return exec_in_cage(
+                cage,
+                args.exe,
+                mount_ro_dir=args.mount_ro,
+                global_config=global_cfg,
+                network_override=args.network,
+                proton_override=args.proton,
+                display_override=DisplayMode(args.display) if args.display else None,
+                debug_log=args.debug,
+                extra_args=extra_args,
+                executor=executor,
+            )
+    except (
+        RegistryError,
+        ImportErrorBase,
+        ValueError,
+        FileNotFoundError,
+        RuntimeError,
+        SandboxError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -500,6 +623,133 @@ def _strip_remainder_separator(args: Sequence[str]) -> list[str]:
     if result and result[0] == "--":
         return result[1:]
     return result
+
+
+def _handle_import(
+    args: argparse.Namespace,
+    registry: CageRegistry,
+    default_display: DisplayMode,
+    input_fn: Callable[[str], str],
+    is_tty: bool,
+    executor: CommandExecutor | None,
+) -> int:
+    source = args.source.expanduser().resolve()
+    if not source.exists():
+        raise FileNotFoundError(f"Source path not found: {source}")
+
+    alias = args.name or (source.stem if source.is_file() else source.name)
+    archive_report = None
+    if source.is_file():
+        archive_report = inspect_archive(source)
+        print(format_archive_report(archive_report))
+        if archive_report.has_warnings:
+            raise ImportErrorBase(
+                "Aborted import because suspicious paths/symlinks were detected in the archive."
+            )
+        if not args.yes and is_tty:
+            proceed = input_fn(
+                f"Proceed with sandboxed extraction into new cage '{alias}'? [Y/n]: "
+            ).strip()
+            if proceed.lower() in ("n", "no"):
+                print("Cancelled.")
+                return 0
+
+    allow_network = args.network
+    if allow_network is None:
+        if is_tty:
+            reply = input_fn(f"Allow network access by default for '{alias}'? [y/N]: ").strip()
+            allow_network = reply.lower() in ("y", "yes")
+        else:
+            allow_network = False
+
+    display = DisplayMode(args.display) if args.display else default_display
+    record = registry.create_cage(
+        alias,
+        network=allow_network,
+        proton=args.proton,
+        display=display,
+    )
+
+    try:
+        if source.is_file():
+            extract_archive_sandboxed(
+                source,
+                record.app_dir,
+                report=archive_report,
+                executor=executor,
+            )
+        else:
+            registry.copy_dir_into_app(record, source)
+    except BaseException:
+        # Roll back partial cage creation if extraction/copy fails or is interrupted.
+        shutil.rmtree(record.root_dir, ignore_errors=True)
+        raise
+
+    detected = discover_executables(record)
+    installers = [exe for exe in detected if looks_like_installer_exe(exe)]
+    if installers and len(installers) == len(detected):
+        print(f"Imported installer cage '{record.config.alias}' ({record.config.id}).")
+        print(f"Next step: proton-cage install {record.config.alias} {installers[0]}")
+        return 0
+
+    chosen = _pick_executable(detected, input_fn, is_tty)
+    if chosen:
+        record = registry.update_config(record.config.id, main_exe=chosen)
+
+    print(f"Imported cage '{record.config.alias}' ({record.config.id})")
+    print(f"  Path:    {record.root_dir}")
+    print(f"  Network: {'on' if record.config.network else 'off'}")
+    print(f"  MainEXE: {record.config.main_exe or '(not set yet)'}")
+    if installers:
+        print(
+            "  Tip: Installer also found -> "
+            f"proton-cage install {record.config.alias} {installers[0]}"
+        )
+    return 0
+
+
+def _handle_install(
+    args: argparse.Namespace,
+    registry: CageRegistry,
+    global_cfg: GlobalConfig,
+    input_fn: Callable[[str], str],
+    is_tty: bool,
+    executor: CommandExecutor | None,
+) -> int:
+    cage = registry.get_cage(args.cage)
+    before_exes = snapshot_prefix_exes(cage)
+    extra_args = _strip_remainder_separator(args.exe_args)
+
+    rc = exec_in_cage(
+        cage,
+        args.installer_exe,
+        mount_ro_dir=args.mount_ro,
+        global_config=global_cfg,
+        network_override=args.network,
+        proton_override=args.proton,
+        display_override=DisplayMode(args.display) if args.display else None,
+        debug_log=args.debug,
+        extra_args=extra_args,
+        executor=executor,
+    )
+
+    after_exes = snapshot_prefix_exes(cage)
+    newly_installed = diff_new_exes(before_exes, after_exes)
+    if newly_installed:
+        print("")
+        print(f"Detected {len(newly_installed)} newly installed executable(s) in prefix:")
+        chosen = _pick_executable(newly_installed, input_fn, is_tty)
+        if chosen:
+            updated = registry.update_config(cage.config.id, main_exe=chosen)
+            print(f"Set main_exe for '{updated.config.alias}' -> {updated.config.main_exe}")
+        else:
+            print(
+                f"Skipped setting main_exe. You can run redistributables with "
+                f"'proton-cage exec {cage.config.alias} <exe>' or set main_exe later."
+            )
+    else:
+        print("No new .exe files detected in prefix/drive_c after installer exited.")
+    return rc
 
 
 if __name__ == "__main__":

@@ -50,6 +50,9 @@ Available now (more commands are added each milestone):
 | `proton-cage rename <cage> <new-alias>` | Rename a cage's display alias without modifying its opaque directory |
 | `proton-cage config <cage> [--net on\|off]` | View or update saved per-cage defaults (`--net`, `--proton`, `--display`, `--main-exe`) |
 | `proton-cage run <cage> [--net \| --offline]` | Launch a persistent cage inside its sandboxed Steam Proton environment |
+| `proton-cage import <archive_or_dir> [--name ALIAS]` | Preview archive contents (blocking Zip-Slip/symlinks) and extract inside `bwrap` |
+| `proton-cage install <cage> <setup.exe> [--mount-ro DIR]` | Run an installer inside a cage (optional RO mount) and auto-detect newly installed `.exe`s |
+| `proton-cage exec <cage> <any.exe> [--mount-ro DIR]` | Run arbitrary `.exe`s (redistributables, patchers, tools) inside an existing cage |
 | `proton-cage remove <cage> [--keep-saves \| --wipe]` | Show disk usage & detected saves, then archive saves or completely wipe the cage |
 
 ## Uninstallation

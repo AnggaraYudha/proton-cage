@@ -212,6 +212,7 @@ def build_proton_sandbox_spec(
     target_args: Sequence[str] = (),
     app_dir: Path | None = None,
     app_read_only: bool = True,
+    extra_ro_binds: Sequence[BindMount] = (),
     chdir_override: str | None = None,
     allow_network: bool = False,
     display_mode: DisplayMode = DisplayMode.WAYLAND,
@@ -245,6 +246,7 @@ def build_proton_sandbox_spec(
             rw_binds.append(mount)
         if chdir_override is None:
             chdir = "/cage/app"
+    ro_binds.extend(extra_ro_binds)
 
     # Point Steam compatibility and shader cache env vars inside the isolated cage so
     # Proton never touches ~/.local/share/Steam or leaks shader caches into host ~/.cache.
@@ -486,13 +488,86 @@ def run_cage(
             f"Cage '{cage.config.alias}' has no main_exe configured. "
             f"Set one with: proton-cage config {cage.config.alias} --main-exe app/<game>.exe"
         )
+    return exec_in_cage(
+        cage,
+        cage.config.main_exe,
+        global_config=global_config,
+        network_override=network_override,
+        proton_override=proton_override,
+        display_override=display_override,
+        debug_log=debug_log,
+        extra_args=extra_args,
+        host_ctx=host_ctx,
+        executor=executor,
+        steam_root=steam_root,
+    )
 
-    rel_exe = validate_cage_relative_path(cage.config.main_exe)
-    host_exe = cage.root_dir / rel_exe
-    if not host_exe.is_file():
-        raise FileNotFoundError(
-            f"Configured executable not found inside cage '{cage.config.alias}': {rel_exe}"
-        )
+
+def exec_in_cage(
+    cage: CageRecord,
+    target_exe: str,
+    *,
+    mount_ro_dir: Path | None = None,
+    global_config: GlobalConfig | None = None,
+    network_override: bool | None = None,
+    proton_override: str | None = None,
+    display_override: DisplayMode | None = None,
+    debug_log: bool = False,
+    extra_args: Sequence[str] = (),
+    host_ctx: HostRuntimeContext | None = None,
+    executor: CommandExecutor | None = None,
+    steam_root: Path | None = None,
+) -> int:
+    """Execute any `.exe` (installer, redistributable, patcher, tool) inside an existing cage.
+
+    Accepts either a cage-relative path (`app/...` or `prefix/...`) or a host filesystem `.exe`
+    path (whose parent directory or explicit `--mount-ro` directory is mounted read-only at
+    `/cage/installer` so large installer folders are never duplicated).
+    """
+    extra_ro_binds: list[BindMount] = []
+    target_in_sandbox: str
+
+    normalized_rel = target_exe.strip().replace("\\", "/")
+    is_cage_rel = normalized_rel.startswith(("app/", "prefix/"))
+
+    if is_cage_rel:
+        rel_exe = validate_cage_relative_path(normalized_rel)
+        host_exe = cage.root_dir / rel_exe
+        if not host_exe.is_file():
+            raise FileNotFoundError(
+                f"Executable not found inside cage '{cage.config.alias}': {rel_exe}"
+            )
+        target_in_sandbox = f"/cage/{rel_exe}"
+        if mount_ro_dir is not None:
+            resolved_mount = mount_ro_dir.expanduser().resolve()
+            if not resolved_mount.is_dir():
+                raise FileNotFoundError(f"Read-only mount directory not found: {resolved_mount}")
+            extra_ro_binds.append(
+                BindMount(source=resolved_mount, dest="/cage/installer", read_only=True)
+            )
+    else:
+        resolved_exe = Path(target_exe).expanduser().resolve()
+        if not resolved_exe.is_file():
+            raise FileNotFoundError(f"Executable not found: {resolved_exe}")
+
+        if mount_ro_dir is not None:
+            resolved_mount = mount_ro_dir.expanduser().resolve()
+            if not resolved_mount.is_dir():
+                raise FileNotFoundError(f"Read-only mount directory not found: {resolved_mount}")
+            if not resolved_exe.is_relative_to(resolved_mount):
+                raise ValueError(
+                    f"Target executable {resolved_exe} is not inside --mount-ro {resolved_mount}."
+                )
+            rel_inside_mount = resolved_exe.relative_to(resolved_mount).as_posix()
+            extra_ro_binds.append(
+                BindMount(source=resolved_mount, dest="/cage/installer", read_only=True)
+            )
+            target_in_sandbox = f"/cage/installer/{rel_inside_mount}"
+        else:
+            extra_ro_binds.append(
+                BindMount(source=resolved_exe.parent, dest="/cage/installer", read_only=True)
+            )
+            target_in_sandbox = f"/cage/installer/{resolved_exe.name}"
 
     gcfg = global_config or GlobalConfig()
     steam_override = Path(gcfg.steam_root) if gcfg.steam_root else None
@@ -508,9 +583,7 @@ def run_cage(
     requested_display = cage.config.display if display_override is None else display_override
     effective_display = _resolve_display_mode(requested_display, proton_build)
 
-    target_in_sandbox = f"/cage/{rel_exe}"
     target_chdir = str(PurePosixPath(target_in_sandbox).parent)
-
     ctx = host_ctx or HostRuntimeContext.from_host()
     runner = executor or SubprocessExecutor()
 
@@ -520,6 +593,7 @@ def run_cage(
         target_in_sandbox=target_in_sandbox,
         target_chdir=target_chdir,
         target_args=tuple(extra_args),
+        extra_ro_binds=tuple(extra_ro_binds),
         allow_network=allow_network,
         display_mode=effective_display,
         debug_log=debug_log,
@@ -539,6 +613,7 @@ def run_cage(
             target_in_sandbox=target_in_sandbox,
             target_chdir=target_chdir,
             target_args=tuple(extra_args),
+            extra_ro_binds=tuple(extra_ro_binds),
             allow_network=allow_network,
             display_mode=DisplayMode.COMPAT,
             debug_log=debug_log,
@@ -572,6 +647,7 @@ def _launch_cage_once(
     target_in_sandbox: str,
     target_chdir: str,
     target_args: Sequence[str],
+    extra_ro_binds: Sequence[BindMount] = (),
     allow_network: bool,
     display_mode: DisplayMode,
     debug_log: bool,
@@ -591,6 +667,7 @@ def _launch_cage_once(
         target_args=tuple(target_args),
         app_dir=cage.app_dir,
         app_read_only=False,
+        extra_ro_binds=extra_ro_binds,
         chdir_override=target_chdir,
         allow_network=allow_network,
         display_mode=display_mode,
