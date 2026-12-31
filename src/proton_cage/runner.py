@@ -185,7 +185,7 @@ class CommandExecutor(Protocol):
     """Port abstracting subprocess execution for deterministic testing."""
 
     def run_capture(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]: ...
-    def run_interactive(self, argv: Sequence[str]) -> int: ...
+    def run_interactive(self, argv: Sequence[str], *, stdin_text: str | None = None) -> int: ...
 
 
 class SubprocessExecutor:
@@ -200,8 +200,11 @@ class SubprocessExecutor:
             check=False,
         )
 
-    def run_interactive(self, argv: Sequence[str]) -> int:
-        proc = subprocess.run(list(argv), check=False)
+    def run_interactive(self, argv: Sequence[str], *, stdin_text: str | None = None) -> int:
+        if stdin_text is not None:
+            proc = subprocess.run(list(argv), input=stdin_text, text=True, check=False)
+        else:
+            proc = subprocess.run(list(argv), check=False)
         return proc.returncode
 
 

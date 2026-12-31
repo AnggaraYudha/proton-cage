@@ -18,7 +18,7 @@ A lightweight, auditable Linux CLI for running untrusted third-party Windows exe
 
 ### Optional (auto-detected when present)
 - **Encrypted Vault:** `gocryptfs` and `libsecret-tools` (`sudo apt install gocryptfs libsecret-tools`)
-- **`.7z` / `.rar` Archives:** `7zip` (`sudo apt install 7zip`; `.zip` works out of the box)
+- **`.7z` / `.rar` / `.iso` & Multi-Part Archives:** `7zip` (`sudo apt install 7zip`; single `.zip` works out of the box)
 - **Isolated X11 Fallback:** `Xwayland` (ships with Ubuntu Wayland) or `gamescope` (`sudo apt install gamescope`)
 
 ## Installation
@@ -59,7 +59,7 @@ Run `proton-cage --help` or `proton-cage <command> --help` for full option detai
 ### Importing, Installing & Running
 | Command | Description |
 | --- | --- |
-| `proton-cage import <archive_or_dir> [--name ALIAS]` | Preview archive contents (blocking Zip-Slip/symlinks) and extract inside `bwrap` |
+| `proton-cage import <archive_or_dir> [--name ALIAS]` | Preview single or multi-part archives (`.zip`, `.7z`, `.rar`, `.iso`, `.001`, `.z01`+`.zip`, `.part1.rar`, `.rar`+`.r00`) or directories and extract inside `bwrap` |
 | `proton-cage install <cage> <setup.exe> [--mount-ro DIR]` | Run an installer inside a cage (optional RO mount) and auto-detect newly installed `.exe`s |
 | `proton-cage exec <cage> <any.exe> [--mount-ro DIR]` | Run arbitrary `.exe`s (redistributables, patchers, tools) inside an existing cage |
 | `proton-cage run <cage> [--net \| --offline] [--detach]` | Launch a cage's main `.exe` (`-d` detaches so you can close the terminal) |

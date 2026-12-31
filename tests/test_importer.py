@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -14,13 +16,18 @@ from pathlib import Path
 
 from proton_cage import cli
 from proton_cage.importer import (
+    ArchiveEntry,
     ImportErrorBase,
     ImportSecurityError,
+    build_archive_report,
+    detect_installer_payload_dir,
     diff_new_exes,
+    discover_archive_in_dir,
     extract_archive_sandboxed,
     format_archive_report,
     inspect_archive,
     parse_7z_slt_output,
+    resolve_archive_volumes,
     snapshot_prefix_exes,
 )
 from proton_cage.registry import CageRegistry
@@ -32,6 +39,7 @@ class FakeExtractExecutor:
         self.extract_file = extract_file
         self.rc = rc
         self.recorded_argvs: list[list[str]] = []
+        self.recorded_stdins: list[str | None] = []
 
     def run_capture(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
         self.recorded_argvs.append(list(argv))
@@ -39,8 +47,9 @@ class FakeExtractExecutor:
             args=list(argv), returncode=self.rc, stdout="", stderr=""
         )
 
-    def run_interactive(self, argv: Sequence[str]) -> int:
+    def run_interactive(self, argv: Sequence[str], *, stdin_text: str | None = None) -> int:
         self.recorded_argvs.append(list(argv))
+        self.recorded_stdins.append(stdin_text)
         if self.extract_file is not None and "/cage/out" in argv:
             out_idx = argv.index("/cage/out")
             host_out = Path(argv[out_idx - 1])
@@ -201,6 +210,147 @@ Symbolic Link = /etc/passwd
             bad_file.write_text("hi", encoding="utf-8")
             with self.assertRaises(ImportErrorBase):
                 inspect_archive(bad_file)
+
+    def test_resolve_multipart_volume_schemes_and_gap_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Numeric split .zip.001..003 (starting from part 003 normalizes to 001).
+            for i in (1, 2, 3):
+                (root / f"SpaceApp.zip.{i:03d}").write_bytes(b"x" * 10)
+            vol_split = resolve_archive_volumes(root / "SpaceApp.zip.003")
+            self.assertEqual(vol_split.entry_file.name, "SpaceApp.zip.001")
+            self.assertEqual(vol_split.archive_format, "zip-split")
+            self.assertEqual(vol_split.base_name, "SpaceApp")
+            self.assertEqual(vol_split.volume_count, 3)
+
+            # Gap detection on numeric split (.002 missing).
+            (root / "SpaceApp.zip.002").unlink()
+            with self.assertRaisesRegex(ImportErrorBase, "SpaceApp.zip.002"):
+                resolve_archive_volumes(root / "SpaceApp.zip.001")
+
+            # 2. Classic WinZip split (.z01 + .z02 + .zip), triggered from either .z01 or .zip.
+            (root / "WinZipApp.z01").write_bytes(b"a")
+            (root / "WinZipApp.z02").write_bytes(b"b")
+            (root / "WinZipApp.zip").write_bytes(b"c")
+            vol_z = resolve_archive_volumes(root / "WinZipApp.z01")
+            self.assertEqual(vol_z.entry_file.name, "WinZipApp.zip")
+            self.assertEqual(vol_z.archive_format, "zip-multipart")
+            self.assertEqual(vol_z.volume_count, 3)
+            self.assertEqual(resolve_archive_volumes(root / "WinZipApp.zip"), vol_z)
+
+            # Missing final .zip fails fast.
+            (root / "WinZipApp.zip").unlink()
+            with self.assertRaisesRegex(ImportErrorBase, "WinZipApp.zip"):
+                resolve_archive_volumes(root / "WinZipApp.z01")
+
+            # 3. Modern RAR (.part01.rar..part03.rar), triggered from part02.
+            for i in (1, 2, 3):
+                (root / f"Quest.part{i:02d}.rar").write_bytes(b"r")
+            vol_rar = resolve_archive_volumes(root / "Quest.part02.rar")
+            self.assertEqual(vol_rar.entry_file.name, "Quest.part01.rar")
+            self.assertEqual(vol_rar.base_name, "Quest")
+            self.assertEqual(vol_rar.volume_count, 3)
+
+            # 4. Legacy RAR (.rar + .r00 + .r01) and .iso.
+            (root / "OldApp.rar").write_bytes(b"r")
+            (root / "OldApp.r00").write_bytes(b"0")
+            (root / "OldApp.r01").write_bytes(b"1")
+            vol_leg = resolve_archive_volumes(root / "OldApp.r01")
+            self.assertEqual(vol_leg.entry_file.name, "OldApp.rar")
+            self.assertEqual(vol_leg.volume_count, 3)
+
+            (root / "Disc.iso").write_bytes(b"iso")
+            vol_iso = resolve_archive_volumes(root / "Disc.iso")
+            self.assertEqual(vol_iso.archive_format, "iso")
+            self.assertEqual(vol_iso.base_name, "Disc")
+
+    def test_multipart_bwrap_mounts_only_matched_volumes_never_unrelated_downloads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            downloads = Path(tmp) / "Downloads"
+            downloads.mkdir()
+            (downloads / "private_tax_2026.pdf").write_text("secret", encoding="utf-8")
+            (downloads / "Build.zip.001").write_bytes(b"1")
+            (downloads / "Build.zip.002").write_bytes(b"2")
+
+            vol_set = resolve_archive_volumes(downloads / "Build.zip.001")
+            report = build_archive_report(
+                vol_set.entry_file,
+                vol_set.archive_format,
+                [ArchiveEntry("Build/Game.exe", 500, False, encrypted=True)],
+                volume_set=vol_set,
+            )
+
+            fake = FakeExtractExecutor()
+            extract_archive_sandboxed(
+                vol_set.entry_file,
+                Path(tmp) / "out",
+                report=report,
+                password="ArchiveSecret99",
+                host_ctx=HostRuntimeContext(uid=1000),
+                executor=fake,
+                sevenz_bin="/usr/bin/7z",
+            )
+
+        argv = fake.recorded_argvs[0]
+        # Uses tmpfs /cage/archive + per-volume RO binds; never mounts Downloads/ or leaks secrets.
+        self.assertIn("/cage/archive", argv)
+        self.assertIn("/cage/archive/Build.zip.001", argv)
+        self.assertIn("/cage/archive/Build.zip.002", argv)
+        self.assertNotIn(str(downloads), argv)
+        self.assertFalse(any("private_tax_2026" in arg for arg in argv))
+        self.assertFalse(any("ArchiveSecret99" in arg for arg in argv))
+        self.assertEqual(fake.recorded_stdins[0], "ArchiveSecret99\n")
+
+    def test_discover_archive_in_dir_and_installer_payload_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parts_dir = root / "MyDownload"
+            parts_dir.mkdir()
+            (parts_dir / "App.part1.rar").write_bytes(b"1")
+            (parts_dir / "App.part2.rar").write_bytes(b"2")
+            (parts_dir / "README.txt").write_text("notes", encoding="utf-8")
+
+            found = discover_archive_in_dir(parts_dir)
+            self.assertIsNotNone(found)
+            assert found is not None
+            self.assertEqual(found.base_name, "App")
+            self.assertEqual(found.volume_count, 2)
+
+            # Directory containing setup.exe + large .bin triggers zero-copy installer detection.
+            inst_dir = root / "BigInstaller"
+            inst_dir.mkdir()
+            (inst_dir / "setup.exe").write_bytes(b"MZ")
+            (inst_dir / "data-01.bin").write_bytes(b"0" * 2048)
+            self.assertIsNone(discover_archive_in_dir(inst_dir))
+            detected = detect_installer_payload_dir(inst_dir, min_bin_bytes=1024)
+            self.assertIsNotNone(detected)
+            assert detected is not None
+            self.assertEqual(detected[0].name, "setup.exe")
+            self.assertEqual(detected[1], 2048)
+
+    @unittest.skipUnless(shutil.which("7z"), "7z binary required for split-archive integration")
+    def test_real_7z_split_zip_inspection_counts_volumes_and_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "App.exe").write_bytes(b"MZ" + os.urandom(120_000))
+
+            proc = subprocess.run(
+                ["7z", "a", "-tzip", "-v50k", str(root / "Packed.zip"), str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # Inspect starting from part 002 to prove normalization + 7z multi-volume inspection.
+            report = inspect_archive(root / "Packed.zip.002")
+            self.assertEqual(report.archive_format, "zip-split")
+            self.assertEqual(report.volume_count, 3)
+            self.assertEqual(report.detected_exes, ("src/App.exe",))
+            self.assertIn("3 parts", format_archive_report(report))
 
 
 if __name__ == "__main__":

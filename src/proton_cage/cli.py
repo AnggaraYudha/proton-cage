@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import os
 import shutil
 import subprocess
@@ -21,12 +22,18 @@ from proton_cage.config import (
 )
 from proton_cage.doctor import HostProbe, SystemHostProbe, format_report, run_doctor
 from proton_cage.importer import (
+    ArchivePasswordRequired,
+    ArchiveVolumeSet,
     ImportErrorBase,
+    detect_installer_payload_dir,
     diff_new_exes,
+    discover_archive_in_dir,
     extract_archive_sandboxed,
+    find_nested_archive,
     format_archive_report,
     inspect_archive,
     looks_like_installer_exe,
+    resolve_archive_volumes,
     snapshot_prefix_exes,
 )
 from proton_cage.registry import (
@@ -79,7 +86,7 @@ command groups:
     remove              Preview disk usage/saves, then archive saves or wipe the cage
 
   Importing, Installing & Running:
-    import              Preview archive (.zip/.7z/.rar) or dir and extract inside bwrap
+    import              Preview single/multi-part archive (.zip/.7z/.rar/.iso/.001) or dir & unpack
     install             Run an installer (optional --mount-ro) and auto-detect new .exe files
     exec                Run any .exe (redistributables, patchers, tools) inside a cage
     run                 Launch a cage's main .exe (supports --detach / -d)
@@ -331,9 +338,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     import_parser = subparsers.add_parser(
         "import",
-        help="Inspect and extract an archive (.zip/.7z/.rar) or directory inside a sandboxed cage.",
+        help=(
+            "Inspect and extract a single/multi-part archive (.zip/.7z/.rar/.iso/.001) "
+            "or directory inside a sandboxed cage."
+        ),
     )
-    import_parser.add_argument("source", type=Path, help="Path to a .zip/.7z/.rar archive or dir.")
+    import_parser.add_argument(
+        "source",
+        type=Path,
+        help="Path to an archive (or any multi-part volume) or directory.",
+    )
     import_parser.add_argument(
         "--name",
         default=None,
@@ -557,6 +571,7 @@ def main(
     probe: HostProbe | None = None,
     data_root: Path | None = None,
     input_fn: Callable[[str], str] = input,
+    password_fn: Callable[[str], str] = getpass.getpass,
     interactive: bool | None = None,
     executor: CommandExecutor | None = None,
     vault_manager: VaultManager | None = None,
@@ -649,7 +664,13 @@ def main(
                 )
             if args.command == "import":
                 return _handle_import(
-                    args, registry, global_cfg.default_display, input_fn, is_tty, executor
+                    args,
+                    registry,
+                    global_cfg.default_display,
+                    input_fn,
+                    password_fn,
+                    is_tty,
+                    executor,
                 )
             if args.command == "install":
                 return _handle_install(args, registry, global_cfg, input_fn, is_tty, executor)
@@ -1130,6 +1151,7 @@ def _handle_import(
     registry: CageRegistry,
     default_display: DisplayMode,
     input_fn: Callable[[str], str],
+    password_fn: Callable[[str], str],
     is_tty: bool,
     executor: CommandExecutor | None,
 ) -> int:
@@ -1137,10 +1159,55 @@ def _handle_import(
     if not source.exists():
         raise FileNotFoundError(f"Source path not found: {source}")
 
-    alias = args.name or (source.stem if source.is_file() else source.name)
-    archive_report = None
+    volume_set: ArchiveVolumeSet | None = None
     if source.is_file():
-        archive_report = inspect_archive(source)
+        volume_set = resolve_archive_volumes(source)
+    else:
+        volume_set = discover_archive_in_dir(source)
+        if volume_set is not None:
+            print(
+                f"Detected {volume_set.archive_format} archive in '{source.name}' "
+                f"({volume_set.volume_count} volume(s))."
+            )
+
+    alias = args.name or (volume_set.base_name if volume_set else source.name)
+
+    if volume_set is None and source.is_dir():
+        payload = detect_installer_payload_dir(source)
+        if payload is not None:
+            setup_exe, bin_bytes = payload
+            locked_flag = " --locked" if getattr(args, "locked", False) else ""
+            print(
+                f"Notice: '{source.name}' looks like a multi-part installer folder "
+                f"({format_bytes(bin_bytes)} of .bin payload files)."
+            )
+            print("Copying it into app/ duplicates disk space. Recommended zero-copy workflow:")
+            print(
+                f'  proton-cage create "{alias}"{locked_flag} && '
+                f'proton-cage install "{alias}" "{setup_exe}" '
+                f'--mount-ro "{source}"{locked_flag}'
+            )
+            if not args.yes and is_tty:
+                proceed = input_fn("Copy installer directory into cage anyway? [y/N]: ").strip()
+                if proceed.lower() not in ("y", "yes"):
+                    print("Cancelled.")
+                    return 0
+
+    archive_report = None
+    archive_password: str | None = None
+    if volume_set is not None:
+        try:
+            archive_report = inspect_archive(volume_set.entry_file, volume_set=volume_set)
+        except ArchivePasswordRequired:
+            if not is_tty:
+                raise
+            archive_password = password_fn("Archive password: ")
+            archive_report = inspect_archive(
+                volume_set.entry_file,
+                volume_set=volume_set,
+                password=archive_password,
+            )
+
         print(format_archive_report(archive_report))
         if archive_report.has_warnings:
             raise ImportErrorBase(
@@ -1153,6 +1220,12 @@ def _handle_import(
             if proceed.lower() in ("n", "no"):
                 print("Cancelled.")
                 return 0
+        if archive_report.encrypted and archive_password is None:
+            if not is_tty:
+                raise ArchivePasswordRequired(
+                    "Archive is password-protected; run interactively to enter password."
+                )
+            archive_password = password_fn("Archive password (for extraction): ")
 
     allow_network = args.network
     if allow_network is None:
@@ -1171,11 +1244,12 @@ def _handle_import(
     )
 
     try:
-        if source.is_file():
+        if volume_set is not None:
             extract_archive_sandboxed(
-                source,
+                volume_set.entry_file,
                 record.app_dir,
                 report=archive_report,
+                password=archive_password,
                 executor=executor,
             )
         else:
@@ -1186,10 +1260,37 @@ def _handle_import(
         raise
 
     detected = discover_executables(record)
+    if not detected:
+        nested = find_nested_archive(record.app_dir)
+        if nested is not None:
+            print(
+                f"No .exe found yet, but a nested archive was extracted: "
+                f"{nested.entry_file.relative_to(record.root_dir).as_posix()}"
+            )
+            extract_nested = args.yes
+            if not args.yes and is_tty:
+                reply = input_fn(
+                    f"Extract nested {nested.archive_format} inside sandbox too? [Y/n]: "
+                ).strip()
+                extract_nested = reply.lower() not in ("n", "no")
+            if extract_nested:
+                nested_report = inspect_archive(nested.entry_file, volume_set=nested)
+                print(format_archive_report(nested_report))
+                extract_archive_sandboxed(
+                    nested.entry_file,
+                    record.app_dir,
+                    report=nested_report,
+                    executor=executor,
+                )
+                for vol in nested.volumes:
+                    vol.unlink(missing_ok=True)
+                detected = discover_executables(record)
+
     installers = [exe for exe in detected if looks_like_installer_exe(exe)]
     if installers and len(installers) == len(detected):
+        locked_flag = " --locked" if getattr(args, "locked", False) else ""
         print(f"Imported installer cage '{record.config.alias}' ({record.config.id}).")
-        print(f"Next step: proton-cage install {record.config.alias} {installers[0]}")
+        print(f"Next step: proton-cage install {record.config.alias} {installers[0]}{locked_flag}")
         return 0
 
     chosen = _pick_executable(detected, input_fn, is_tty)
@@ -1242,6 +1343,7 @@ def _handle_install(
         if chosen:
             updated = registry.update_config(cage.config.id, main_exe=chosen)
             print(f"Set main_exe for '{updated.config.alias}' -> {updated.config.main_exe}")
+            _maybe_cleanup_extracted_installer(cage, args.installer_exe, chosen, input_fn, is_tty)
         else:
             print(
                 f"Skipped setting main_exe. You can run redistributables with "
@@ -1250,6 +1352,36 @@ def _handle_install(
     else:
         print("No new .exe files detected in prefix/drive_c after installer exited.")
     return rc
+
+
+def _maybe_cleanup_extracted_installer(
+    cage: CageRecord,
+    installer_exe: str,
+    chosen_main_exe: str,
+    input_fn: Callable[[str], str],
+    is_tty: bool,
+) -> None:
+    """Offer to clear temporary installer files in `app/` once installed into `prefix/`."""
+    norm_installer = installer_exe.strip().replace("\\", "/")
+    if not (norm_installer.startswith("app/") and chosen_main_exe.startswith("prefix/")):
+        return
+    if not is_tty or not cage.app_dir.is_dir():
+        return
+    app_bytes = sum(
+        p.stat().st_size for p in cage.app_dir.rglob("*") if p.is_file() and not p.is_symlink()
+    )
+    if app_bytes == 0:
+        return
+    reply = input_fn(
+        f"Reclaim {format_bytes(app_bytes)} by deleting temporary installer files in app/? [y/N]: "
+    ).strip()
+    if reply.lower() in ("y", "yes"):
+        for child in cage.app_dir.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink(missing_ok=True)
+        print(f"Cleaned temporary installer files in {cage.app_dir}.")
 
 
 if __name__ == "__main__":

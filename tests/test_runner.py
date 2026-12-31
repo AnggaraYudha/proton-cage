@@ -38,7 +38,7 @@ class FakeExecutor:
             stderr=self.stderr,
         )
 
-    def run_interactive(self, argv: Sequence[str]) -> int:
+    def run_interactive(self, argv: Sequence[str], *, stdin_text: str | None = None) -> int:
         self.recorded_argvs.append(list(argv))
         return self.returncode
 
