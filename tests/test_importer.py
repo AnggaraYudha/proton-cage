@@ -13,6 +13,7 @@ import zipfile
 from collections.abc import Sequence
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from proton_cage import cli
 from proton_cage.importer import (
@@ -351,6 +352,47 @@ Symbolic Link = /etc/passwd
             self.assertEqual(report.volume_count, 3)
             self.assertEqual(report.detected_exes, ("src/App.exe",))
             self.assertIn("3 parts", format_archive_report(report))
+
+    def test_cli_install_prompts_xwayland_isolated_default_yes_and_prints_c_drive_tip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            reg = CageRegistry(data_dir / "cages", data_dir / "archived-saves")
+            cage = reg.create_cage("WizardTest")
+            (cage.app_dir / "setup.exe").write_bytes(b"MZ")
+
+            captured_displays: list[object] = []
+
+            def fake_exec(*_args, **kwargs) -> int:
+                captured_displays.append(kwargs.get("display_override"))
+                return 0
+
+            buf = io.StringIO()
+            with (
+                patch("proton_cage.cli.exec_in_cage", side_effect=fake_exec),
+                patch("shutil.which", return_value="/usr/bin/Xwayland"),
+                redirect_stdout(buf),
+            ):
+                # Pressing Enter (empty reply) defaults to Yes -> XWAYLAND_ISOLATED.
+                rc1 = cli.main(
+                    ["install", "WizardTest", "app/setup.exe"],
+                    data_root=data_dir,
+                    input_fn=lambda _: "",
+                    interactive=True,
+                )
+                # Replying "n" leaves display_override as None (uses cage default).
+                rc2 = cli.main(
+                    ["install", "WizardTest", "app/setup.exe"],
+                    data_root=data_dir,
+                    input_fn=lambda _: "n",
+                    interactive=True,
+                )
+
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(captured_displays[0].value, "xwayland-isolated")
+        self.assertIsNone(captured_displays[1])
+        self.assertIn("C:\\Games\\", buf.getvalue())
 
 
 if __name__ == "__main__":

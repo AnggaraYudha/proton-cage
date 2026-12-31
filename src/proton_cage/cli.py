@@ -1321,6 +1321,23 @@ def _handle_install(
     before_exes = snapshot_prefix_exes(cage)
     extra_args = _strip_remainder_separator(args.exe_args)
 
+    display_override = DisplayMode(args.display) if args.display else None
+    if (
+        display_override is None
+        and is_tty
+        and (shutil.which("Xwayland") or shutil.which("gamescope"))
+    ):
+        reply = input_fn(
+            "Use isolated Xwayland window for this installer (better scaling & Alt+Tab)? [Y/n]: "
+        ).strip()
+        if reply.lower() not in ("n", "no"):
+            display_override = DisplayMode.XWAYLAND_ISOLATED
+
+    print(
+        "Tip: Set the installer destination path to C:\\Games\\... "
+        "(avoid Z:\\, which maps to bwrap's RAM-capped tmpfs)."
+    )
+
     rc = exec_in_cage(
         cage,
         args.installer_exe,
@@ -1328,7 +1345,7 @@ def _handle_install(
         global_config=global_cfg,
         network_override=args.network,
         proton_override=args.proton,
-        display_override=DisplayMode(args.display) if args.display else None,
+        display_override=display_override,
         debug_log=args.debug,
         extra_args=extra_args,
         executor=executor,
