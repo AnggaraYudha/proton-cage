@@ -64,6 +64,9 @@ class _StubFuse:
     def is_mounted(self, mount_dir: Path) -> bool:
         return False
 
+    def is_mount_broken(self, mount_dir: Path) -> bool:
+        return False
+
 
 class SavesAndUninstallTests(unittest.TestCase):
     def test_inspect_saves_finds_prefix_and_app_save_dirs_and_checkpoints_roundtrip(self) -> None:

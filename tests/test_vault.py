@@ -57,6 +57,7 @@ class FakeFuse:
         self.passphrases_seen: list[str] = []
         self.active_passphrase: str | None = None
         self.unmount_calls = 0
+        self.broken_mount = False
 
     def init_cipherdir(self, cipher_dir: Path, passphrase: str) -> None:
         self.passphrases_seen.append(passphrase)
@@ -86,11 +87,15 @@ class FakeFuse:
     def unmount(self, mount_dir: Path) -> None:
         self.unmount_calls += 1
         self.mounted_paths.discard(mount_dir)
+        self.broken_mount = False
         if mount_dir.is_symlink():
             mount_dir.unlink()
 
     def is_mounted(self, mount_dir: Path) -> bool:
         return mount_dir in self.mounted_paths
+
+    def is_mount_broken(self, mount_dir: Path) -> bool:
+        return self.broken_mount and mount_dir in self.mounted_paths
 
 
 class VaultTests(unittest.TestCase):
@@ -415,6 +420,39 @@ class VaultTests(unittest.TestCase):
                 )
             self.assertEqual(list((data_dir / "cages").iterdir()), [])
             self.assertEqual(len(list((root / "vault_backing" / "cages").iterdir())), 1)
+
+    def test_unlocked_auto_heals_broken_enotconn_fuse_mount(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            keyring = FakeKeyring()
+            auth = FakeAuthGate()
+            fuse = FakeFuse(root / "backing")
+            mgr = VaultManager(
+                data_dir,
+                runtime_dir=root / "runtime",
+                keyring=keyring,
+                auth_gate=auth,
+                fuse=fuse,
+            )
+            mgr.init_vault()
+
+            with mgr.unlocked() as reg:
+                reg.create_cage("RecoveredApp")
+
+            # Simulate a crashed gocryptfs daemon leaving a dead ENOTCONN entry in /proc/mounts.
+            fuse.mounted_paths.add(mgr.mount_dir)
+            fuse.broken_mount = True
+            self.assertTrue(mgr.status().mount_broken)
+
+            auth_before = auth.verify_calls
+            with mgr.unlocked() as reg:
+                cages = reg.list_cages()
+                self.assertEqual([c.config.alias for c in cages], ["RecoveredApp"])
+            # Must have re-authenticated, remounted fresh, and auto-locked cleanly on exit.
+            self.assertEqual(auth.verify_calls, auth_before + 1)
+            self.assertFalse(mgr.status().mounted)
+            self.assertFalse(mgr.status().mount_broken)
 
 
 if __name__ == "__main__":

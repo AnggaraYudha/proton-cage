@@ -797,7 +797,14 @@ def _handle_vault(args: argparse.Namespace, vault: VaultManager) -> int:
 
     if args.vault_command == "status":
         st = vault.status()
-        state = "UNLOCKED (mounted)" if st.mounted else ("LOCKED" if st.initialized else "NOT INIT")
+        if st.mount_broken:
+            state = "STALE/CRASHED FUSE MOUNT (run 'proton-cage vault lock' or any -L command)"
+        elif st.mounted:
+            state = "UNLOCKED (mounted)"
+        elif st.initialized:
+            state = "LOCKED"
+        else:
+            state = "NOT INIT"
         print(f"Vault status: {state}")
         print(f"  Auth mode:  {st.auth_mode.value}")
         print(f"  Cipher dir: {st.cipher_dir}")

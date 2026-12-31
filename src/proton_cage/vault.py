@@ -10,6 +10,7 @@ Architecture (Ports & Adapters):
 
 from __future__ import annotations
 
+import errno
 import getpass
 import os
 import secrets
@@ -48,6 +49,7 @@ class VaultStatus:
     auth_mode: VaultAuthMode
     cipher_dir: Path
     mount_dir: Path
+    mount_broken: bool = False
 
 
 class KeyringPort(Protocol):
@@ -70,6 +72,7 @@ class FuseMountPort(Protocol):
     ) -> None: ...
     def unmount(self, mount_dir: Path) -> None: ...
     def is_mounted(self, mount_dir: Path) -> bool: ...
+    def is_mount_broken(self, mount_dir: Path) -> bool: ...
 
 
 class GnomeKeyringAdapter:
@@ -240,6 +243,22 @@ class GoCryptFSAdapter:
         if not fusermount:
             raise VaultError("fusermount3 not found. Install with: sudo apt install fuse3")
 
+        # Dead FUSE mounts (e.g. gocryptfs killed by SIGKILL/OOM) respond with ENOTCONN;
+        # detach immediately with lazy unmount instead of retrying normal unmount.
+        if self.is_mount_broken(mount_dir):
+            lazy = subprocess.run(
+                [fusermount, "-uz", str(mount_dir)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if lazy.returncode != 0 and self.is_mounted(mount_dir):
+                detail = (lazy.stderr or lazy.stdout).strip()
+                raise VaultError(f"Failed to clean up dead vault mount at {mount_dir}: {detail}")
+            _cleanup_empty_mount_dir(mount_dir)
+            return
+
         # Brief retry loop lets wineserver finish closing any trailing handles cleanly.
         last_error = ""
         for delay in (0.0, 0.25, 0.5, 1.0, 1.5):
@@ -283,6 +302,15 @@ class GoCryptFSAdapter:
                 return True
         return False
 
+    def is_mount_broken(self, mount_dir: Path) -> bool:
+        if not self.is_mounted(mount_dir):
+            return False
+        try:
+            os.stat(mount_dir)
+            return False
+        except OSError as exc:
+            return exc.errno in (errno.ENOTCONN, errno.EIO, errno.ESTALE)
+
 
 def default_runtime_dir() -> Path:
     """Return `$XDG_RUNTIME_DIR/proton-cage` (in-RAM tmpfs, wiped on logout/reboot)."""
@@ -319,12 +347,15 @@ class VaultManager:
 
     def status(self) -> VaultStatus:
         global_cfg = load_global_config(self.data_root)
+        mounted = self.fuse.is_mounted(self.mount_dir)
+        broken = self.fuse.is_mount_broken(self.mount_dir) if mounted else False
         return VaultStatus(
             initialized=(self.cipher_dir / "gocryptfs.conf").is_file(),
-            mounted=self.fuse.is_mounted(self.mount_dir),
+            mounted=mounted,
             auth_mode=global_cfg.vault_auth_mode,
             cipher_dir=self.cipher_dir,
             mount_dir=self.mount_dir,
+            mount_broken=broken,
         )
 
     def init_vault(self, *, auth_mode: VaultAuthMode = VaultAuthMode.KEYRING) -> VaultStatus:
@@ -442,11 +473,20 @@ class VaultManager:
             raise VaultError("Encrypted vault is not initialized yet. Run: proton-cage vault init")
 
         if st.mounted:
-            yield CageRegistry(
-                cages_dir=self.mount_dir / "cages",
-                archived_saves_dir=self.mount_dir / "archived-saves",
-            )
-            return
+            if st.mount_broken:
+                # Auto-heal dead FUSE endpoints left behind after OOM/SIGKILL crashes so
+                # Path.is_dir() never silently swallows ENOTCONN and shows an empty vault.
+                print(
+                    "Detected stale/crashed vault FUSE mount (ENOTCONN); "
+                    "cleaning up before unlocking..."
+                )
+                self.fuse.unmount(self.mount_dir)
+            else:
+                yield CageRegistry(
+                    cages_dir=self.mount_dir / "cages",
+                    archived_saves_dir=self.mount_dir / "archived-saves",
+                )
+                return
 
         if st.auth_mode == VaultAuthMode.KEYRING:
             self.auth_gate.verify_password()
